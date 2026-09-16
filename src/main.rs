@@ -1,0 +1,681 @@
+//! mouse-dict-ocr: hold the Command key over any on-screen text (not just
+//! browser text, unlike Mouse Dictionary) to OCR the word/phrase under and
+//! to the right of the cursor and show its definition from any
+//! Dictionary.app dictionary, updating live as the cursor moves.
+
+mod capture;
+mod config;
+mod dcs;
+mod format;
+mod lemma;
+mod login_item;
+mod menubar;
+mod ocr;
+mod popup;
+mod worker;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use core_graphics::event::{
+    CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventType, CallbackResult, EventField,
+};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+
+use crate::dcs::DictionaryServices;
+use crate::popup::Popup;
+use crate::worker::{Content, Frame, Worker};
+
+const CAPTURE_LEFT_MARGIN: f64 = 120.0;
+// Right of the cursor stays 580pt; only the left margin grew.
+const CAPTURE_WIDTH: f64 = CAPTURE_LEFT_MARGIN + 580.0;
+const CAPTURE_HEIGHT: f64 = 60.0;
+
+struct AppState {
+    popup: Popup,
+    worker: Worker,
+    /// Whether the popup is currently switched on (the trigger toggles it).
+    active: Cell<bool>,
+    /// Incremented each time the popup is switched on, so frames the worker
+    /// finishes for an earlier session are ignored.
+    epoch: Cell<u64>,
+    /// Whether the trigger combination is held right now.
+    trigger_held: Cell<bool>,
+    /// Whether the trigger has been held on its own since it went down - a
+    /// key press or click while holding it means the user is typing a
+    /// shortcut, not tapping the trigger.
+    tap_pending: Cell<bool>,
+}
+
+thread_local! {
+    /// The app state, reachable from worker results delivered to the main
+    /// thread and from the settings window.
+    static APP: RefCell<Option<Rc<AppState>>> = const { RefCell::new(None) };
+}
+
+/// Called by the settings window after any setting changes.
+pub fn settings_changed() {
+    if let Some(app) = APP.with(|a| a.borrow().clone()) {
+        app.popup.reload_settings(config::get().debug);
+        if app.active.get() {
+            app.worker.request_repeat();
+        }
+    }
+}
+
+/// Left/right Command, Shift, Control and Option keycodes.
+const MODIFIER_KEYCODES: [i64; 8] = [54, 55, 56, 60, 59, 62, 58, 61];
+
+/// Whether `flags` is exactly the configured trigger combination.
+fn trigger_held(flags: CGEventFlags) -> bool {
+    let cmd = flags.contains(CGEventFlags::CGEventFlagCommand);
+    let shift = flags.contains(CGEventFlags::CGEventFlagShift);
+    let ctrl = flags.contains(CGEventFlags::CGEventFlagControl);
+    let alt = flags.contains(CGEventFlags::CGEventFlagAlternate);
+    match config::get().trigger {
+        config::Trigger::Command => cmd && !shift && !ctrl && !alt,
+        config::Trigger::CommandShift => cmd && shift && !ctrl && !alt,
+        config::Trigger::CommandControl => cmd && ctrl && !shift && !alt,
+    }
+}
+
+impl AppState {
+    /// Switches the popup on or off. On, it follows the cursor until it's
+    /// switched off again.
+    fn toggle(&self, x: f64, y: f64) {
+        let active = !self.active.get();
+        self.active.set(active);
+        if active {
+            self.epoch.set(self.epoch.get() + 1);
+            self.worker.request(x, y, self.epoch.get());
+        } else {
+            self.worker.cancel();
+            self.popup.hide();
+        }
+    }
+
+    /// Tracks the trigger across `FlagsChanged` events, toggling on a tap -
+    /// the trigger pressed and released with nothing else in between - so
+    /// ordinary shortcuts like ⌘C don't switch the popup on and off.
+    fn flags_changed(&self, flags: CGEventFlags, x: f64, y: f64) {
+        let held = trigger_held(flags);
+        if held && !self.trigger_held.get() {
+            self.trigger_held.set(true);
+            self.tap_pending.set(true);
+        } else if !held && self.trigger_held.get() {
+            self.trigger_held.set(false);
+            if self.tap_pending.replace(false) {
+                self.toggle(x, y);
+            }
+        }
+    }
+
+    /// Any key or click while the trigger is down means it wasn't a tap.
+    fn other_input(&self) {
+        self.tap_pending.set(false);
+    }
+
+    fn mouse_moved(&self, x: f64, y: f64) {
+        if self.active.get() {
+            self.worker.request(x, y, self.epoch.get());
+        }
+    }
+
+    /// Shows a frame the worker finished (main thread).
+    fn show_frame(&self, frame: Frame) {
+        if !self.active.get() || frame.epoch != self.epoch.get() {
+            return;
+        }
+        let debug = config::get().debug;
+        let size = frame.rect.size;
+        let html = match frame.content {
+            Content::Definition(html) => html,
+            Content::NoEntry(phrase) if debug => {
+                format::plain_html(&format!("(no dictionary entry for {phrase:?})"))
+            }
+            Content::NoWord if debug => format::plain_html("(no word here)"),
+            _ => return self.popup.hide(),
+        };
+        self.popup
+            .show(frame.x, frame.y, &html, &frame.image, size, frame.nx, frame.region);
+    }
+}
+
+/// One-shot pipeline test: capture+OCR+lookup at a fixed screen point and
+/// print the result, without installing the key hook or showing the popup
+/// UI. Useful for validating capture/OCR/dictionary lookup in isolation,
+/// since modifier-only key holds can't easily be synthesized for an
+/// end-to-end UI test. Usage: `mouse-dict-ocr --test-point X Y [dict-name]`.
+fn run_test_point(x: f64, y: f64, dict_name_arg: Option<String>) {
+    println!(
+        "screen recording access: {}",
+        CGPreflightScreenCaptureAccess()
+    );
+    let dict_services = DictionaryServices::load();
+    let available: Vec<&str> = dict_services
+        .dictionaries
+        .iter()
+        .map(|d| d.short_name.as_str())
+        .collect();
+    println!("available dictionaries: {available:?}");
+    let dict_name = dict_name_arg.unwrap_or_else(|| config::get().dictionary);
+    println!("using dictionary: {dict_name:?}");
+
+    let Some((image, rect)) =
+        capture::capture_region(x, y, CAPTURE_LEFT_MARGIN, CAPTURE_WIDTH, CAPTURE_HEIGHT)
+    else {
+        println!("capture_region returned None (check Screen Recording permission)");
+        return;
+    };
+    println!("captured rect: {rect:?}");
+    ocr::debug_dump(&image);
+
+    let nx = (x - rect.origin.x) / rect.size.width;
+    let ny = 1.0 - (y - rect.origin.y) / rect.size.height;
+    match ocr::word_and_phrase_at(&image, nx, ny) {
+        Some(hit) => {
+            println!("OCR phrase candidate: {:?} region={:?}", hit.phrase, hit.region);
+            match dict_services.find(&dict_name) {
+                Some(dict) => {
+                    let entries = dcs::lookup_all(dict, &hit.phrase);
+                    if entries.is_empty() {
+                        println!("no dictionary entry found for {:?}", hit.phrase);
+                    }
+                    for (headword, definition) in &entries {
+                        println!("matched headword: {headword:?}");
+                        println!("definition:\n{definition}\n");
+                    }
+                }
+                None => println!("dictionary {dict_name:?} not found"),
+            }
+        }
+        None => println!("OCR found no word at/right of the cursor point"),
+    }
+}
+
+/// Loads a PNG as a `CGImage`, for the debug modes that work on a file
+/// instead of the screen.
+fn load_png(path: &str) -> objc2_core_foundation::CFRetained<objc2_core_graphics::CGImage> {
+    let path = std::ffi::CString::new(path).expect("path");
+    unsafe {
+        let provider =
+            objc2_core_graphics::CGDataProvider::with_filename(path.as_ptr()).expect("open PNG");
+        objc2_core_graphics::CGImage::with_png_data_provider(
+            Some(&provider),
+            std::ptr::null(),
+            false,
+            objc2_core_graphics::CGColorRenderingIntent::RenderingIntentDefault,
+        )
+        .expect("decode PNG")
+    }
+}
+
+fn main() {
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+
+    let raw_args: Vec<String> = std::env::args().collect();
+    let debug_flag = raw_args.iter().any(|a| a == "--debug");
+    let fast_ocr_flag = raw_args.iter().any(|a| a == "--fast-ocr");
+    let args: Vec<String> = raw_args
+        .iter()
+        .filter(|a| *a != "--debug" && *a != "--fast-ocr")
+        .cloned()
+        .collect();
+    let mode = args.get(1).map(String::as_str);
+
+    if mode == Some("--test-screens") {
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        for screen in objc2_app_kit::NSScreen::screens(mtm).iter() {
+            println!("screen frame={:?}", screen.frame());
+        }
+        println!(
+            "mainScreen frame={:?}",
+            objc2_app_kit::NSScreen::mainScreen(mtm).map(|s| s.frame())
+        );
+        return;
+    }
+    if mode == Some("--test-format") {
+        // --test-format WORD [dict]: print the raw definition(s), the HTML
+        // built from them, and the text that HTML renders back to.
+        let word = args.get(2).expect("usage: --test-format WORD [dict]");
+        let dict_services = DictionaryServices::load();
+        let dict_name = args.get(3).cloned().unwrap_or_else(|| config::get().dictionary);
+        let Some(dict) = dict_services.find(&dict_name) else {
+            println!("dictionary {dict_name:?} not found");
+            return;
+        };
+        let entries = dcs::lookup_all(dict, word);
+        if entries.is_empty() {
+            println!("no entry for {word:?}");
+            return;
+        }
+        for (headword, definition) in &entries {
+            println!("raw definition for {headword:?}:\n{definition}\n");
+        }
+        let html = format::to_badged_html(&entries);
+        println!("badged html:\n{html}\n");
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        match popup::html_to_attributed_string(&html) {
+            Some(attr) => println!("round-tripped plain text:\n{}", attr.string()),
+            None => println!("NSAttributedString(html:) returned nil"),
+        }
+        return;
+    }
+    if mode == Some("--test-measure") {
+        // --test-measure WORD: the size the popup measures for a definition.
+        let word = args.get(2).expect("usage: --test-measure WORD");
+        let dict_services = DictionaryServices::load();
+        let dict_name = config::get().dictionary;
+        let Some(dict) = dict_services.find(&dict_name) else {
+            println!("dictionary {dict_name:?} not found");
+            return;
+        };
+        let entries = dcs::lookup_all(dict, word);
+        let html = format::to_badged_html(&entries);
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let popup = Popup::new(mtm, debug_flag);
+        let (w, h) = popup.measure(&html);
+        println!(
+            "entries={} html={} bytes -> label {w:.1} x {h:.1}",
+            entries.len(),
+            html.len()
+        );
+        return;
+    }
+    if mode == Some("--save-capture") {
+        // --save-capture X Y W H PATH: save a screen rect as PNG, in the
+        // same Quartz coordinates the pipeline uses.
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        let usage = "usage: --save-capture X Y W H PATH";
+        let nums: Vec<f64> = (2..6)
+            .map(|i| args.get(i).expect(usage).parse().unwrap())
+            .collect();
+        let path = args.get(6).expect(usage);
+        let rect = CGRect {
+            origin: CGPoint { x: nums[0], y: nums[1] },
+            size: CGSize { width: nums[2], height: nums[3] },
+        };
+        let image = capture::capture_rect(rect).expect("capture failed");
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        let data = unsafe {
+            rep.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &objc2_foundation::NSDictionary::new(),
+            )
+        }
+        .expect("PNG encode failed");
+        std::fs::write(path, data.to_vec()).expect("write failed");
+        println!("saved {path}");
+        return;
+    }
+    if mode == Some("--test-image") {
+        // --test-image PNG NX NY: OCR a PNG and print the phrase picked at a
+        // normalized point (0..1, origin top-left).
+        let usage = "usage: --test-image PNG NX NY";
+        let image = load_png(args.get(2).expect(usage));
+        let nx: f64 = args.get(3).expect(usage).parse().unwrap();
+        let ny: f64 = args.get(4).expect(usage).parse().unwrap();
+        ocr::debug_dump(&image);
+        match ocr::word_and_phrase_at(&image, nx, 1.0 - ny) {
+            Some(hit) => println!("phrase: {:?}\nregion: {:?}", hit.phrase, hit.region),
+            None => println!("no word at point"),
+        }
+        return;
+    }
+    if mode == Some("--bench") {
+        // --bench PNG NX NY PHRASE: time each pipeline stage.
+        let usage = "usage: --bench PNG NX NY PHRASE";
+        let image = load_png(args.get(2).expect(usage));
+        let nx: f64 = args.get(3).expect(usage).parse().unwrap();
+        let ny: f64 = args.get(4).expect(usage).parse().unwrap();
+        let phrase = args.get(5).expect(usage).clone();
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let time = |label: &str, n: u32, f: &mut dyn FnMut()| {
+            f();
+            let t = Instant::now();
+            for _ in 0..n {
+                f();
+            }
+            println!(
+                "{label:<28} {:>8.1} ms",
+                t.elapsed().as_secs_f64() * 1000.0 / n as f64
+            );
+        };
+        time("capture", 10, &mut || {
+            capture::capture_region(400.0, 300.0, CAPTURE_LEFT_MARGIN, CAPTURE_WIDTH, CAPTURE_HEIGHT);
+        });
+        time("ocr", 5, &mut || {
+            ocr::word_and_phrase_at(&image, nx, 1.0 - ny);
+        });
+        let dict_services = DictionaryServices::load();
+        let dict_name = config::get().dictionary;
+        let dict = dict_services.find(&dict_name).expect("dictionary");
+        let mut entries = Vec::new();
+        time("dcs::lookup_all", 5, &mut || {
+            entries = dcs::lookup_all(dict, &phrase);
+        });
+        let mut html = String::new();
+        time("format::to_badged_html", 20, &mut || {
+            html = format::to_badged_html(&entries);
+        });
+        time("html -> NSAttributedString", 5, &mut || {
+            popup::html_to_attributed_string(&html);
+        });
+        let popup = Popup::new(mtm, debug_flag);
+        let size = objc2_core_foundation::CGSize {
+            width: CAPTURE_WIDTH,
+            height: CAPTURE_HEIGHT,
+        };
+        time("popup.show", 5, &mut || {
+            popup.show(400.0, 300.0, &html, &image, size, nx, None);
+        });
+        return;
+    }
+    if mode == Some("--test-point") {
+        let usage = "usage: --test-point X Y [dict]";
+        let x: f64 = args.get(2).expect(usage).parse().unwrap();
+        let y: f64 = args.get(3).expect(usage).parse().unwrap();
+        run_test_point(x, y, args.get(4).cloned());
+        return;
+    }
+    if mode == Some("--test-region") {
+        let usage = "usage: --test-region X Y W H";
+        let x: f64 = args.get(2).expect(usage).parse().unwrap();
+        let y: f64 = args.get(3).expect(usage).parse().unwrap();
+        let w: f64 = args.get(4).expect(usage).parse().unwrap();
+        let h: f64 = args.get(5).expect(usage).parse().unwrap();
+        match capture::capture_region(x + w / 2.0, y + h / 2.0, w / 2.0, w, h) {
+            Some((image, rect)) => {
+                println!("rect: {rect:?}");
+                ocr::debug_dump(&image);
+            }
+            None => println!("capture failed"),
+        }
+        return;
+    }
+    if mode == Some("--test-popup") {
+        // --test-popup X Y [dict]: show the popup for one screen point and
+        // keep the app running for 10s so it can be looked at.
+        let usage = "usage: --test-popup X Y [dict]";
+        let x: f64 = args.get(2).expect(usage).parse().unwrap();
+        let y: f64 = args.get(3).expect(usage).parse().unwrap();
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let dict_services = DictionaryServices::load();
+        let dict_name = args.get(4).cloned().unwrap_or_else(|| config::get().dictionary);
+        let Some((image, rect)) =
+            capture::capture_region(x, y, CAPTURE_LEFT_MARGIN, CAPTURE_WIDTH, CAPTURE_HEIGHT)
+        else {
+            println!("capture failed");
+            return;
+        };
+        let nx = (x - rect.origin.x) / rect.size.width;
+        let ny = 1.0 - (y - rect.origin.y) / rect.size.height;
+        let hit = ocr::word_and_phrase_at(&image, nx, ny);
+        let html = match (&hit, dict_services.find(&dict_name)) {
+            (Some(hit), Some(dict)) => {
+                let entries = dcs::lookup_all(dict, &hit.phrase);
+                if entries.is_empty() {
+                    format::plain_html(&format!("(no dictionary entry for {:?})", hit.phrase))
+                } else {
+                    format::to_badged_html(&entries)
+                }
+            }
+            _ => format::plain_html("(no word here)"),
+        };
+        let popup = Popup::new(mtm, debug_flag);
+        popup.show(x, y, &html, &image, rect.size, nx, hit.map(|h| h.region));
+        if raw_args.iter().any(|a| a == "--copy") {
+            popup.copy_to_clipboard();
+            println!("popup copied to clipboard");
+        }
+        println!("popup shown; running the app loop for 10s for inspection");
+        unsafe {
+            libc::alarm(10);
+        }
+        app.run();
+        return;
+    }
+    if mode == Some("--show-settings") {
+        // Opens the settings window directly, without the event tap.
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let menu_bar = menubar::install(mtm);
+        menu_bar.0.open_settings();
+        // Fixed position so screenshots of it are reproducible.
+        if let Some(window) = objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter().next() {
+            window.setFrameOrigin(objc2_core_foundation::CGPoint { x: 80.0, y: 900.0 });
+        }
+        app.run();
+        return;
+    }
+    if mode == Some("--bench-live") {
+        run_bench_live(mtm, &args, debug_flag, fast_ocr_flag);
+        return;
+    }
+
+    if !CGPreflightScreenCaptureAccess() {
+        eprintln!(
+            "画面収録の許可がありません。システム設定 > プライバシーとセキュリティ > \
+             画面収録 で許可してから起動し直してください。"
+        );
+        CGRequestScreenCaptureAccess();
+    }
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    // Settings win; the CLI flags stay as overrides for a terminal run.
+    if debug_flag {
+        let mut config = config::get();
+        config.debug = true;
+        config::set(config);
+    }
+    if let Some(name) = args.get(1).cloned().or_else(|| std::env::var("MOUSE_DICT_NAME").ok()) {
+        let mut config = config::get();
+        config.dictionary = name;
+        config::set(config);
+    }
+    let config = config::get();
+    eprintln!(
+        "どこでもポップアップ辞書 {}: 辞書『{}』、起動キー {}（タップで表示/非表示）",
+        config::VERSION,
+        config.dictionary,
+        config.trigger.label()
+    );
+
+    ocr::set_fast(fast_ocr_flag);
+    let worker = Worker::spawn(
+        worker::CaptureSize {
+            left_margin: CAPTURE_LEFT_MARGIN,
+            width: CAPTURE_WIDTH,
+            height: CAPTURE_HEIGHT,
+        },
+        |frame| {
+            let app = APP.with(|a| a.borrow().clone());
+            if let Some(app) = app {
+                app.show_frame(frame);
+            }
+        },
+    );
+    let state = Rc::new(AppState {
+        popup: Popup::new(mtm, config.debug),
+        worker,
+        active: Cell::new(false),
+        epoch: Cell::new(0),
+        trigger_held: Cell::new(false),
+        tap_pending: Cell::new(false),
+    });
+    APP.with(|a| *a.borrow_mut() = Some(state.clone()));
+    // Kept alive for the lifetime of the app.
+    let _menu_bar = menubar::install(mtm);
+
+    let result = CGEventTap::with_enabled(
+        CGEventTapLocation::Session,
+        CGEventTapPlacement::HeadInsertEventTap,
+        CGEventTapOptions::ListenOnly,
+        vec![
+            CGEventType::FlagsChanged,
+            CGEventType::MouseMoved,
+            CGEventType::KeyDown,
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+        ],
+        |_proxy, etype, event| {
+            let loc = event.location();
+            match etype {
+                CGEventType::FlagsChanged => state.flags_changed(event.get_flags(), loc.x, loc.y),
+                CGEventType::MouseMoved => state.mouse_moved(loc.x, loc.y),
+                CGEventType::KeyDown => {
+                    // Modifier keys arrive as FlagsChanged; a KeyDown for one
+                    // is something synthetic, and shouldn't count as "the
+                    // user typed a shortcut".
+                    let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+                    if !MODIFIER_KEYCODES.contains(&keycode) {
+                        state.other_input();
+                    }
+                }
+                CGEventType::LeftMouseDown | CGEventType::RightMouseDown => state.other_input(),
+                _ => {}
+            }
+            CallbackResult::Keep
+        },
+        || app.run(),
+    );
+
+    if result.is_err() {
+        // Without the tap the trigger can't work, but the menu-bar item and
+        // its settings still should - the user needs them to find out why.
+        eprintln!(
+            "イベントタップを登録できませんでした。システム設定 > プライバシーとセキュリティ > \
+             アクセシビリティ で許可してから起動し直してください。"
+        );
+        app.run();
+    }
+}
+
+/// `--bench-live X Y [SECONDS] [PNG]`: drives the real worker and popup with
+/// a synthetic 120 Hz cursor sweep from `(X, Y)`, optionally over a PNG shown
+/// in a window there, and reports how often and how fresh the updates are. A
+/// negative SECONDS holds the cursor still instead of sweeping, to leave one
+/// popup up for inspection.
+fn run_bench_live(mtm: MainThreadMarker, args: &[String], debug: bool, fast_ocr: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LATENCY_US: AtomicU64 = AtomicU64::new(0);
+    static MAX_LATENCY_US: AtomicU64 = AtomicU64::new(0);
+
+    let usage = "usage: --bench-live X Y [SECONDS] [PNG]";
+    let x0: f64 = args.get(2).expect(usage).parse().unwrap();
+    let y0: f64 = args.get(3).expect(usage).parse().unwrap();
+    let secs: f64 = args.get(4).map(|s| s.parse().unwrap()).unwrap_or(3.0);
+    ocr::set_fast(fast_ocr);
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    // Optional PNG shown in a window whose left edge is 40pt left of X and
+    // vertically centred on Y, so the sweep reads static text.
+    let _text_window = args.get(5).map(|png| {
+        use objc2::{AnyThread, MainThreadOnly};
+        use objc2_app_kit::{NSBackingStoreType, NSImage, NSImageView, NSWindow, NSWindowStyleMask};
+        use objc2_core_foundation::{CGPoint, CGRect};
+        let image =
+            NSImage::initWithContentsOfFile(NSImage::alloc(), &objc2_foundation::NSString::from_str(png))
+                .expect("can't load PNG");
+        let size = image.size();
+        let primary_h = objc2_app_kit::NSScreen::screens(mtm)
+            .iter()
+            .find(|s| s.frame().origin.x == 0.0 && s.frame().origin.y == 0.0)
+            .map(|s| s.frame().size.height)
+            .unwrap();
+        let frame = CGRect {
+            origin: CGPoint {
+                x: x0 - 40.0,
+                y: primary_h - y0 - size.height / 2.0,
+            },
+            size,
+        };
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                frame,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+        let view = NSImageView::imageViewWithImage(&image, mtm);
+        window.setContentView(Some(&view));
+        window.orderFrontRegardless();
+        window
+    });
+
+    let worker = Worker::spawn(
+        worker::CaptureSize {
+            left_margin: CAPTURE_LEFT_MARGIN,
+            width: CAPTURE_WIDTH,
+            height: CAPTURE_HEIGHT,
+        },
+        |frame| {
+            let us = frame.requested_at.elapsed().as_micros() as u64;
+            FRAMES.fetch_add(1, Ordering::Relaxed);
+            LATENCY_US.fetch_add(us, Ordering::Relaxed);
+            MAX_LATENCY_US.fetch_max(us, Ordering::Relaxed);
+            let app = APP.with(|a| a.borrow().clone());
+            if let Some(app) = app {
+                app.show_frame(frame);
+            }
+        },
+    );
+    let state = Rc::new(AppState {
+        popup: Popup::new(mtm, debug),
+        worker,
+        active: Cell::new(true),
+        epoch: Cell::new(1),
+        trigger_held: Cell::new(false),
+        tap_pending: Cell::new(false),
+    });
+    APP.with(|a| *a.borrow_mut() = Some(state));
+
+    // A dispatch-queue feed stands in for the event tap, delivering
+    // positions on the main thread like real mouse-move events.
+    fn feed(start: Instant, x0: f64, y0: f64, secs: f64) {
+        use std::sync::atomic::Ordering;
+        let t = start.elapsed().as_secs_f64();
+        if t >= secs.abs() {
+            let n = FRAMES.load(Ordering::Relaxed).max(1);
+            println!(
+                "{} popup updates in {:.1}s = {:.1}/s, latency avg {:.0} ms, max {:.0} ms",
+                FRAMES.load(Ordering::Relaxed),
+                secs.abs(),
+                FRAMES.load(Ordering::Relaxed) as f64 / secs.abs(),
+                LATENCY_US.load(Ordering::Relaxed) as f64 / n as f64 / 1000.0,
+                MAX_LATENCY_US.load(Ordering::Relaxed) as f64 / 1000.0,
+            );
+            std::process::exit(0);
+        }
+        let app = APP.with(|a| a.borrow().clone()).unwrap();
+        // Negative SECONDS holds the cursor still instead of sweeping.
+        let x = if secs < 0.0 { x0 } else { x0 + (t * 120.0) % 500.0 };
+        app.mouse_moved(x, y0);
+        let when = dispatch2::DispatchTime::try_from(Duration::from_micros(8333)).unwrap();
+        let _ = dispatch2::DispatchQueue::main().after(when, move || feed(start, x0, y0, secs));
+    }
+    // Start after the worker's warm-up, as a real trigger press would.
+    let warm = dispatch2::DispatchTime::try_from(Duration::from_secs(2)).unwrap();
+    let _ = dispatch2::DispatchQueue::main().after(warm, move || feed(Instant::now(), x0, y0, secs));
+    app.run();
+}

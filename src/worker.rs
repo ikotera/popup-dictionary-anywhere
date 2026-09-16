@@ -1,0 +1,257 @@
+//! Background thread that runs capture -> OCR -> dictionary lookup, so the
+//! event tap (and with it the main thread) never waits on them.
+//!
+//! Only the newest cursor position matters: requests overwrite each other,
+//! and a finished frame overwrites any frame the main thread hasn't picked
+//! up yet, so a slow step never builds a backlog of stale positions.
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use objc2_core_foundation::{CFRetained, CGRect};
+use objc2_core_graphics::CGImage;
+
+use crate::dcs::{self, DictionaryServices};
+use crate::{capture, format, ocr};
+
+pub enum Content {
+    /// Rendered definition HTML for the phrase under the cursor.
+    Definition(String),
+    /// OCR found a phrase but the dictionary has nothing for it.
+    NoEntry(String),
+    NoWord,
+}
+
+pub struct Frame {
+    /// Which Command-key hold this frame belongs to.
+    pub epoch: u64,
+    /// When the cursor position this frame was built for was requested.
+    pub requested_at: Instant,
+    pub x: f64,
+    pub y: f64,
+    pub image: CFRetained<CGImage>,
+    pub rect: CGRect,
+    /// Cursor x within the capture, normalized.
+    pub nx: f64,
+    pub region: Option<CGRect>,
+    pub content: Content,
+}
+
+#[derive(Default)]
+struct Job {
+    /// Latest cursor position to process; `None` while Command isn't held.
+    pos: Option<(f64, f64)>,
+    requested_at: Option<Instant>,
+    epoch: u64,
+    /// Bumped on every request so the worker can tell a new one apart from
+    /// the one it already handled.
+    seq: u64,
+}
+
+struct Shared {
+    job: Mutex<Job>,
+    wake: Condvar,
+    /// Finished frame waiting for the main thread.
+    frame: Mutex<Option<Frame>>,
+}
+
+pub struct Worker {
+    shared: Arc<Shared>,
+}
+
+pub struct CaptureSize {
+    pub left_margin: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Worker {
+    /// Starts the worker thread. `on_frame` runs on the main thread with
+    /// each frame the main thread gets to.
+    pub fn spawn(size: CaptureSize, on_frame: fn(Frame)) -> Self {
+        let shared = Arc::new(Shared {
+            job: Mutex::new(Job::default()),
+            wake: Condvar::new(),
+            frame: Mutex::new(None),
+        });
+        let thread_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("capture-ocr-lookup".into())
+            .spawn(move || run(thread_shared, size, on_frame))
+            .expect("failed to start worker thread");
+        Self { shared }
+    }
+
+    /// Asks for the pipeline to run at `(x, y)`, replacing any position
+    /// that hasn't been started yet.
+    pub fn request(&self, x: f64, y: f64, epoch: u64) {
+        let mut job = self.shared.job.lock().unwrap();
+        job.pos = Some((x, y));
+        job.requested_at = Some(Instant::now());
+        job.epoch = epoch;
+        job.seq += 1;
+        self.shared.wake.notify_one();
+    }
+
+    /// Re-runs the pipeline at the last requested position, for when a
+    /// setting changes while the popup is up.
+    pub fn request_repeat(&self) {
+        let mut job = self.shared.job.lock().unwrap();
+        if job.pos.is_some() {
+            job.requested_at = Some(Instant::now());
+            job.seq += 1;
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Drops any pending position (the popup was switched off).
+    pub fn cancel(&self) {
+        self.shared.job.lock().unwrap().pos = None;
+        self.shared.frame.lock().unwrap().take();
+    }
+}
+
+/// Whether a capture of `rect` (taken with the cursor `left_margin` from its
+/// left edge) still gives the cursor at `(x, y)` enough surrounding text to
+/// be hit-tested without capturing anew: some context to the left, most of
+/// the original right-hand run still ahead, and vertically near the middle.
+fn cursor_within(rect: CGRect, x: f64, y: f64, left_margin: f64) -> bool {
+    const MIN_LEFT: f64 = 40.0;
+    const MAX_SLIDE_RIGHT: f64 = 200.0;
+    let mid_y = rect.origin.y + rect.size.height / 2.0;
+    x >= rect.origin.x + MIN_LEFT
+        && x <= rect.origin.x + left_margin + MAX_SLIDE_RIGHT
+        && (y - mid_y).abs() <= rect.size.height / 4.0
+}
+
+fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
+    // DictionaryServices refs aren't shared across threads; this thread
+    // owns its own.
+    let dict_services = DictionaryServices::load();
+    let mut dict_name = crate::config::get().dictionary;
+    let mut dict = dict_services.find(&dict_name);
+
+    // Vision loads its model and DCS its index on first use, which would
+    // otherwise stall the first Command press by most of a second.
+    objc2::rc::autoreleasepool(|_| {
+        if let Some((image, _)) = capture::capture_region(0.0, 0.0, 0.0, 200.0, size.height) {
+            ocr::recognize(&image);
+        }
+        if let Some(d) = dict {
+            dcs::lookup_all(d, "warm up");
+        }
+    });
+
+    // The last full OCR: capture rect, its image, and what Vision found.
+    let mut last_ocr: Option<(CGRect, CFRetained<CGImage>, ocr::Recognized)> = None;
+    let mut done_seq = 0;
+    let mut current_epoch = 0;
+    // Phrase from the previous frame and the HTML built for it, so the
+    // dictionary is only queried when the phrase under the cursor changes.
+    let mut last_lookup: Option<(String, Option<String>)> = None;
+
+    loop {
+        let (x, y, epoch, requested_at) = {
+            let mut job = shared.job.lock().unwrap();
+            loop {
+                if let Some((x, y)) = job.pos {
+                    if job.seq != done_seq {
+                        done_seq = job.seq;
+                        break (x, y, job.epoch, job.requested_at.unwrap_or_else(Instant::now));
+                    }
+                }
+                job = shared.wake.wait(job).unwrap();
+            }
+        };
+        if epoch != current_epoch {
+            current_epoch = epoch;
+            last_lookup = None;
+        }
+        // Picking a different dictionary invalidates the cached lookup.
+        let configured = crate::config::get().dictionary;
+        if configured != dict_name {
+            dict_name = configured;
+            dict = dict_services.find(&dict_name);
+            last_lookup = None;
+        }
+
+        let frame = objc2::rc::autoreleasepool(|_| {
+            // OCR is the slow step (~70 ms). While the cursor slides along
+            // the line it last recognized, re-capture that same rect instead
+            // (~20 ms): if the pixels haven't changed, the old recognition
+            // still describes the screen and only the hit-test is redone.
+            let reusable = last_ocr.take().filter(|(rect, ..)| {
+                cursor_within(*rect, x, y, size.left_margin)
+            });
+            // If they have changed, that fresh capture of the old rect still
+            // has enough context around the cursor to OCR directly.
+            let (image, rect, recognized) = match reusable {
+                Some((rect, old_image, recognized)) => {
+                    let now = capture::capture_rect(rect)?;
+                    if capture::same_pixels(&now, &old_image) {
+                        (old_image, rect, recognized)
+                    } else {
+                        let recognized = ocr::recognize(&now)?;
+                        (now, rect, recognized)
+                    }
+                }
+                None => {
+                    let (image, rect) =
+                        capture::capture_region(x, y, size.left_margin, size.width, size.height)?;
+                    let recognized = ocr::recognize(&image)?;
+                    (image, rect, recognized)
+                }
+            };
+            // Vision's normalized, bottom-left-origin convention; the capture
+            // rect is in Quartz top-left/y-down coordinates.
+            let nx = (x - rect.origin.x) / rect.size.width;
+            let ny = 1.0 - (y - rect.origin.y) / rect.size.height;
+            let hit = ocr::hit_at(&recognized, nx, ny);
+            last_ocr = Some((rect, image.clone(), recognized));
+
+            let (region, content) = match hit {
+                None => (None, Content::NoWord),
+                Some(hit) => {
+                    let stale = last_lookup.as_ref().is_none_or(|(p, _)| p != &hit.phrase);
+                    if stale {
+                        let html = dict
+                            .map(|d| dcs::lookup_all(d, &hit.phrase))
+                            .filter(|entries| !entries.is_empty())
+                            .map(|entries| format::to_badged_html(&entries));
+                        last_lookup = Some((hit.phrase.clone(), html));
+                    }
+                    let content = match last_lookup.as_ref().and_then(|(_, h)| h.clone()) {
+                        Some(html) => Content::Definition(html),
+                        None => Content::NoEntry(hit.phrase),
+                    };
+                    (Some(hit.region), content)
+                }
+            };
+            Some(Frame {
+                epoch,
+                requested_at,
+                x,
+                y,
+                image,
+                rect,
+                nx,
+                region,
+                content,
+            })
+        });
+        let Some(frame) = frame else { continue };
+
+        // Only schedule a main-thread hop when none is already pending; a
+        // pending one will pick up this newer frame instead.
+        let replaced = shared.frame.lock().unwrap().replace(frame);
+        if replaced.is_none() {
+            let shared = shared.clone();
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let frame = shared.frame.lock().unwrap().take();
+                if let Some(frame) = frame {
+                    on_frame(frame);
+                }
+            });
+        }
+    }
+}
