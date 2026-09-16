@@ -5,6 +5,7 @@
 //! and a finished frame overwrites any frame the main thread hasn't picked
 //! up yet, so a slow step never builds a backlog of stale positions.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -53,6 +54,11 @@ struct Shared {
     wake: Condvar,
     /// Finished frame waiting for the main thread.
     frame: Mutex<Option<Frame>>,
+    /// Set once Vision and the dictionary have loaded. The first OCR after
+    /// a new build can take minutes - the text recognizer's model is
+    /// compiled for the Neural Engine by a system daemon - and until then
+    /// no frame can come out, so the app needs to be able to say so.
+    ready: AtomicBool,
 }
 
 pub struct Worker {
@@ -73,6 +79,7 @@ impl Worker {
             job: Mutex::new(Job::default()),
             wake: Condvar::new(),
             frame: Mutex::new(None),
+            ready: AtomicBool::new(false),
         });
         let thread_shared = shared.clone();
         std::thread::Builder::new()
@@ -105,6 +112,11 @@ impl Worker {
     }
 
     /// Drops any pending position (the popup was switched off).
+    /// Whether warm-up has finished and frames can be produced.
+    pub fn ready(&self) -> bool {
+        self.shared.ready.load(Ordering::Relaxed)
+    }
+
     pub fn cancel(&self) {
         self.shared.job.lock().unwrap().pos = None;
         self.shared.frame.lock().unwrap().take();
@@ -141,6 +153,7 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
             dcs::lookup_all(d, "warm up");
         }
     });
+    shared.ready.store(true, Ordering::Relaxed);
 
     // The last full OCR: capture rect, its image, and what Vision found.
     let mut last_ocr: Option<(CGRect, CFRetained<CGImage>, ocr::Recognized)> = None;

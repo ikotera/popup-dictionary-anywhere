@@ -22,14 +22,26 @@ cp -R "dist/Popup Dictionary Anywhere.app" /Applications/
 ```
 
 Then open it from /Applications (it has no Dock icon - look for the book in
-the menu bar) and grant two permissions in System Settings > Privacy &
-Security, quitting and reopening the app afterwards:
+the menu bar) and grant three permissions in System Settings > Privacy &
+Security, quitting (right-click the menu-bar icon) and reopening the app
+afterwards:
 
-- **Accessibility** - to watch for the trigger key.
+- **Input Monitoring** - to see the trigger key and the cursor system-wide.
+  Without it the event tap still installs, but only receives events
+  addressed to this app, so the trigger works while the settings panel is
+  open (the app is active then) and nowhere else.
+- **Accessibility** - also asked for when watching for the trigger key.
 - **Screen Recording** - to capture the strip of screen around the cursor.
+  Without it the capture still succeeds but contains only the desktop
+  picture, and the popup says so.
 
-Both are remembered per app *identity*, so rebuilding the bundle can mean
-granting them again.
+The settings panel shows which of the three are granted, with a button for
+each pane. They're remembered per app *identity*, and the bundle is signed
+ad hoc, so every rebuild means granting them again.
+
+The first launch of a new build can also take a few minutes before the
+first lookup: Vision's text recognizer has its model compiled for the
+Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
 
 ## Using it
 

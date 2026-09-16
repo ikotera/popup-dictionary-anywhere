@@ -1,10 +1,21 @@
-//! Accessibility permission: asking for it, and explaining when it's
-//! missing.
+//! The three permissions the app needs: asking for them, and explaining
+//! when they're missing.
 //!
-//! Screen Recording prompts on its own the first time a capture is
-//! attempted (`CGRequestScreenCaptureAccess`), but nothing prompts for
-//! Accessibility - creating the event tap just fails - so the app has to
-//! ask, and say what happened when it still isn't granted.
+//! - **Input Monitoring** lets the listen-only event tap see the trigger key
+//!   and the cursor system-wide. Without it the tap is still created, but
+//!   only receives events addressed to this app - so the trigger works while
+//!   the settings panel is open (the app is active then) and nowhere else.
+//!   Accessibility does not stand in for it.
+//! - **Accessibility** is checked as well, since macOS has accepted it for
+//!   event taps in some versions and it's cheap to ask for.
+//! - **Screen Recording** lets the capture include other apps' windows.
+//!   Without it the capture still succeeds, but holds only the desktop
+//!   picture.
+//!
+//! Screen Recording and Input Monitoring each have a request call that
+//! shows macOS's own prompt the first time; Accessibility is asked for
+//! through `AXIsProcessTrustedWithOptions`. All three only take effect for
+//! a process started after they were granted.
 
 use std::ffi::c_void;
 
@@ -18,39 +29,89 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
 }
 
-const ACCESSIBILITY_URL: &str =
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
-const SCREEN_RECORDING_URL: &str =
-    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+/// A Privacy & Security pane in System Settings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pane {
+    Accessibility,
+    InputMonitoring,
+    ScreenRecording,
+}
 
-/// Whether the app may watch the keyboard, without prompting.
+impl Pane {
+    fn url(self) -> &'static str {
+        match self {
+            Pane::Accessibility => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            Pane::InputMonitoring => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            }
+            Pane::ScreenRecording => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+        }
+    }
+}
+
+/// Which permissions are granted right now, without prompting.
+#[derive(Clone, Copy)]
+pub struct Status {
+    pub accessibility: bool,
+    pub input_monitoring: bool,
+    pub screen_recording: bool,
+}
+
+impl Status {
+    pub fn current() -> Self {
+        Self {
+            accessibility: accessibility_granted(),
+            input_monitoring: objc2_core_graphics::CGPreflightListenEventAccess(),
+            screen_recording: objc2_core_graphics::CGPreflightScreenCaptureAccess(),
+        }
+    }
+
+    pub fn all(self) -> bool {
+        self.accessibility && self.input_monitoring && self.screen_recording
+    }
+}
+
+/// Whether the app is trusted for Accessibility, without prompting.
 pub fn accessibility_granted() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(std::ptr::null()) }
 }
 
-/// Opens the Settings pane for whichever permission is missing.
-pub fn open_settings(accessibility: bool) {
-    let url = if accessibility { ACCESSIBILITY_URL } else { SCREEN_RECORDING_URL };
-    if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
+/// Shows macOS's own prompt for each permission that's missing. Returns
+/// what was granted before asking.
+pub fn request_missing() -> Status {
+    let status = Status::current();
+    if !status.accessibility {
+        let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
+        let value = CFBoolean::new(true);
+        let options: CFRetained<CFDictionary<CFString, CFBoolean>> =
+            CFDictionary::from_slices(&[&*key], &[&*value]);
+        unsafe { AXIsProcessTrustedWithOptions(CFRetained::as_ptr(&options).as_ptr().cast()) };
+    }
+    if !status.input_monitoring {
+        objc2_core_graphics::CGRequestListenEventAccess();
+    }
+    if !status.screen_recording {
+        objc2_core_graphics::CGRequestScreenCaptureAccess();
+    }
+    status
+}
+
+/// Opens a permission's pane in System Settings.
+pub fn open_settings(pane: Pane) {
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(pane.url())) {
         objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
     }
 }
 
-/// Whether the app may watch the keyboard, showing macOS's own "grant
-/// access" prompt the first time it may not.
-pub fn accessibility_trusted() -> bool {
-    let key = CFString::from_static_str("AXTrustedCheckOptionPrompt");
-    let value = CFBoolean::new(true);
-    let options: CFRetained<CFDictionary<CFString, CFBoolean>> =
-        CFDictionary::from_slices(&[&*key], &[&*value]);
-    unsafe { AXIsProcessTrustedWithOptions(CFRetained::as_ptr(&options).as_ptr().cast()) }
-}
-
 /// Explains which permissions are still missing and offers to open the
-/// right Settings pane. There's no terminal to print to when the app is
-/// launched from Finder, so this has to be a window.
-pub fn show_missing_permissions_alert(mtm: MainThreadMarker, accessibility: bool, screen: bool) {
-    if accessibility && screen {
+/// first one's Settings pane. There's no terminal to print to when the app
+/// is launched from Finder, so this has to be a window.
+pub fn show_missing_permissions_alert(mtm: MainThreadMarker, status: Status) {
+    if status.all() {
         return;
     }
     let app = NSApplication::sharedApplication(mtm);
@@ -59,30 +120,35 @@ pub fn show_missing_permissions_alert(mtm: MainThreadMarker, accessibility: bool
     app.activate();
 
     let mut missing = Vec::new();
-    if !accessibility {
-        missing.push("・アクセシビリティ（起動キーの検知に必要）");
+    let mut first = None;
+    if !status.input_monitoring {
+        missing.push("・入力監視（起動キーとカーソルの動きの検知に必要）");
+        first.get_or_insert(Pane::InputMonitoring);
     }
-    if !screen {
+    if !status.accessibility {
+        missing.push("・アクセシビリティ（起動キーの検知に必要）");
+        first.get_or_insert(Pane::Accessibility);
+    }
+    if !status.screen_recording {
         missing.push("・画面収録（カーソル周辺の文字の読み取りに必要）");
+        first.get_or_insert(Pane::ScreenRecording);
     }
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Warning);
     alert.setMessageText(&NSString::from_str("許可が必要です"));
     alert.setInformativeText(&NSString::from_str(&format!(
-        "次の許可がないため、辞書ポップアップを表示できません。\n\n{}\n\n         システム設定 > プライバシーとセキュリティ で\n         「どこでもポップアップ辞書」を追加して有効にし、\n         メニューバーのアイコンから終了して開き直してください。",
+        "次の許可がないため、辞書ポップアップを表示できません。\n\n{}\n\n\
+         システム設定 > プライバシーとセキュリティ で\n\
+         「どこでもポップアップ辞書」を有効にし、\n\
+         メニューバーのアイコンを右クリックして終了してから開き直してください。",
         missing.join("\n")
     )));
     alert.addButtonWithTitle(&NSString::from_str("システム設定を開く"));
     alert.addButtonWithTitle(&NSString::from_str("閉じる"));
     // NSAlertFirstButtonReturn
     if alert.runModal() == 1000 {
-        let target = if !accessibility {
-            ACCESSIBILITY_URL
-        } else {
-            SCREEN_RECORDING_URL
-        };
-        if let Some(url) = NSURL::URLWithString(&NSString::from_str(target)) {
-            objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
+        if let Some(pane) = first {
+            open_settings(pane);
         }
     }
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);

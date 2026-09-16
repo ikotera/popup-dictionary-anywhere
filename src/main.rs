@@ -27,7 +27,7 @@ use core_graphics::event::{
 };
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 
 use crate::dcs::DictionaryServices;
 use crate::popup::Popup;
@@ -188,6 +188,12 @@ impl AppState {
             self.screen_ok.set(CGPreflightScreenCaptureAccess());
             self.epoch.set(self.epoch.get() + 1);
             self.worker.request(x, y, self.epoch.get());
+            // Nothing can come back until warm-up is done, which can take
+            // minutes on the first launch of a new build; without this the
+            // trigger would look dead. The first frame replaces it.
+            if !self.worker.ready() && !self.debug() {
+                self.popup.show_text(&warming_up_html());
+            }
         } else {
             self.worker.cancel();
             if !self.debug() {
@@ -216,7 +222,9 @@ impl AppState {
             .is_none_or(|t| t.elapsed() > FRAME_TIMEOUT);
         if stale {
             let rows = self.debug_status(None, x, y, None);
-            let body = if self.screen_ok.get() {
+            let body = if !self.worker.ready() {
+                warming_up_html()
+            } else if self.screen_ok.get() {
                 format::warning_html(
                     "画面を読み取れていません",
                     &["カーソル周辺のキャプチャが返ってきません。"],
@@ -240,8 +248,15 @@ impl AppState {
         let config = config::get();
         let yes_no = |b: bool| if b { "はい" } else { "いいえ" };
         let mark = |b: bool| if b { "許可済み" } else { "未許可" };
-        let accessibility = permissions::accessibility_granted();
+        let permissions::Status {
+            accessibility,
+            input_monitoring: listen,
+            ..
+        } = permissions::Status::current();
         let screen = self.screen_ok.get();
+        let app_active = MainThreadMarker::new()
+            .map(|mtm| NSApplication::sharedApplication(mtm).isActive())
+            .unwrap_or(false);
         let last_event = match self.last_event_at.get() {
             Some(t) => format!("{:.1}秒前", t.elapsed().as_secs_f64()),
             None => "一度も受信していません".to_string(),
@@ -291,11 +306,17 @@ impl AppState {
             (
                 "許可",
                 format!(
-                    "アクセシビリティ {}／画面収録 {}",
+                    "アクセシビリティ {}／入力監視 {}／画面収録 {}",
                     mark(accessibility),
+                    mark(listen),
                     mark(screen),
                 ),
-                !accessibility || !screen,
+                !accessibility || !listen || !screen,
+            ),
+            (
+                "アプリ",
+                if app_active { "アクティブ" } else { "非アクティブ" }.to_string(),
+                false,
             ),
             (
                 "辞書",
@@ -427,6 +448,17 @@ impl AppState {
             frame.region,
         );
     }
+}
+
+/// Shown while the worker is still loading Vision and the dictionary.
+fn warming_up_html() -> String {
+    format::warning_html(
+        "準備中です",
+        &[
+            "文字認識と辞書を読み込んでいます。",
+            "新しいバージョンの初回起動時は、文字認識モデルの準備に数分かかることがあります。",
+        ],
+    )
 }
 
 /// Re-arms the debug refresh timer for as long as debug mode is on.
@@ -787,13 +819,10 @@ fn main() {
         return;
     }
 
-    // Ask for Accessibility before installing the tap: nothing else
-    // prompts for it, and without it the trigger key can't be seen.
-    let trusted = permissions::accessibility_trusted();
-    let screen = CGPreflightScreenCaptureAccess();
-    if !screen {
-        CGRequestScreenCaptureAccess();
-    }
+    // Ask before installing the tap. A tap created without Input
+    // Monitoring still installs, but only ever sees events addressed to
+    // this app, so the trigger would work only while the app is active.
+    let permission_status = permissions::request_missing();
 
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -898,9 +927,9 @@ fn main() {
         // its settings still should - the user needs them to find out why.
         eprintln!(
             "イベントタップを登録できませんでした。システム設定 > プライバシーとセキュリティ > \
-             アクセシビリティ で許可してから起動し直してください。"
+             入力監視 と アクセシビリティ で許可してから起動し直してください。"
         );
-        permissions::show_missing_permissions_alert(mtm, false, screen);
+        permissions::show_missing_permissions_alert(mtm, permission_status);
         app.run();
         return;
     };
@@ -912,11 +941,9 @@ fn main() {
     tap.enable();
     TAP_PORT.with(|port| port.set(tap.mach_port().as_concrete_TypeRef().cast()));
     state.tap_ok.set(true);
-    // The tap is in place, but without Screen Recording there's nothing to
-    // read - and that permission only takes effect after a relaunch.
-    if !screen {
-        permissions::show_missing_permissions_alert(mtm, trusted, false);
-    }
+    // The tap is in place, but may not see anything outside this app, and
+    // may have nothing to read - and none of that changes until a relaunch.
+    permissions::show_missing_permissions_alert(mtm, permission_status);
     app.run();
 }
 

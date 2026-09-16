@@ -42,6 +42,7 @@ mod tag {
     pub const DEBUG: isize = 6;
     pub const OPEN_ACCESSIBILITY: isize = 7;
     pub const OPEN_SCREEN_RECORDING: isize = 8;
+    pub const OPEN_INPUT_MONITORING: isize = 9;
 }
 
 /// The settings controls, kept so they can be re-read from the saved
@@ -105,7 +106,12 @@ define_class!(
 
         #[unsafe(method(openPermissionSettings:))]
         fn open_permission_settings(&self, sender: &NSControl) {
-            crate::permissions::open_settings(sender.tag() == tag::OPEN_ACCESSIBILITY);
+            use crate::permissions::Pane;
+            crate::permissions::open_settings(match sender.tag() {
+                tag::OPEN_ACCESSIBILITY => Pane::Accessibility,
+                tag::OPEN_INPUT_MONITORING => Pane::InputMonitoring,
+                _ => Pane::ScreenRecording,
+            });
         }
 
         #[unsafe(method(saveClicked:))]
@@ -266,17 +272,13 @@ impl MenuBarController {
     fn refresh_permissions(&self) {
         let label = self.ivars().permission_label.borrow().clone();
         if let Some(label) = label {
-            let mark = |ok: bool| {
-                if ok {
-                    "✓ 許可済み"
-                } else {
-                    "✕ 未許可"
-                }
-            };
+            let mark = |ok: bool| if ok { "✓" } else { "✕" };
+            let status = crate::permissions::Status::current();
             let text = format!(
-                "アクセシビリティ {}   画面収録 {}",
-                mark(crate::permissions::accessibility_granted()),
-                mark(objc2_core_graphics::CGPreflightScreenCaptureAccess()),
+                "許可：アクセシビリティ {}　入力監視 {}　画面収録 {}",
+                mark(status.accessibility),
+                mark(status.input_monitoring),
+                mark(status.screen_recording),
             );
             label.setStringValue(&NSString::from_str(&text));
         }
@@ -560,9 +562,11 @@ impl MenuBarController {
         *self.ivars().permission_label.borrow_mut() = Some(status);
         y -= 26.0;
 
-        for (title, tag, x) in [
-            ("アクセシビリティを開く", tag::OPEN_ACCESSIBILITY, 24.0),
-            ("画面収録を開く", tag::OPEN_SCREEN_RECORDING, 190.0),
+        // Each opens its pane in System Settings.
+        for (title, tag, x, button_w) in [
+            ("アクセシビリティ…", tag::OPEN_ACCESSIBILITY, 24.0, 140.0),
+            ("入力監視…", tag::OPEN_INPUT_MONITORING, 170.0, 90.0),
+            ("画面収録…", tag::OPEN_SCREEN_RECORDING, 266.0, 90.0),
         ] {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(
@@ -575,7 +579,7 @@ impl MenuBarController {
             button.setFrame(CGRect {
                 origin: CGPoint { x, y },
                 size: CGSize {
-                    width: 160.0,
+                    width: button_w,
                     height: 24.0,
                 },
             });
