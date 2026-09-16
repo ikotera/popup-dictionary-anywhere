@@ -11,6 +11,7 @@ mod lemma;
 mod login_item;
 mod menubar;
 mod ocr;
+mod permissions;
 mod popup;
 mod worker;
 
@@ -464,11 +465,11 @@ fn main() {
         return;
     }
 
-    if !CGPreflightScreenCaptureAccess() {
-        eprintln!(
-            "画面収録の許可がありません。システム設定 > プライバシーとセキュリティ > \
-             画面収録 で許可してから起動し直してください。"
-        );
+    // Ask for Accessibility before installing the tap: nothing else
+    // prompts for it, and without it the trigger key can't be seen.
+    let trusted = permissions::accessibility_trusted();
+    let screen = CGPreflightScreenCaptureAccess();
+    if !screen {
         CGRequestScreenCaptureAccess();
     }
 
@@ -560,7 +561,14 @@ fn main() {
             "イベントタップを登録できませんでした。システム設定 > プライバシーとセキュリティ > \
              アクセシビリティ で許可してから起動し直してください。"
         );
+        permissions::show_missing_permissions_alert(mtm, false, screen);
         app.run();
+        return;
+    }
+    // The tap is in place, but without Screen Recording there's nothing to
+    // read - and that permission only takes effect after a relaunch.
+    if !screen {
+        permissions::show_missing_permissions_alert(mtm, trusted, false);
     }
 }
 

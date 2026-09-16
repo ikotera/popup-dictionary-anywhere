@@ -29,6 +29,8 @@ mod tag {
     pub const FONT_SIZE: isize = 4;
     pub const LAUNCH_AT_LOGIN: isize = 5;
     pub const DEBUG: isize = 6;
+    pub const OPEN_ACCESSIBILITY: isize = 7;
+    pub const OPEN_SCREEN_RECORDING: isize = 8;
 }
 
 #[derive(Default)]
@@ -37,6 +39,8 @@ pub struct Ivars {
     /// Font families offered in the settings, in menu order.
     fonts: RefCell<Vec<String>>,
     dictionaries: RefCell<Vec<String>>,
+    /// Shows which permissions are granted; refreshed when the window opens.
+    permission_label: RefCell<Option<Retained<NSTextField>>>,
 }
 
 define_class!(
@@ -57,6 +61,11 @@ define_class!(
         #[unsafe(method(settingChanged:))]
         fn setting_changed(&self, sender: &NSControl) {
             self.apply_setting(sender);
+        }
+
+        #[unsafe(method(openPermissionSettings:))]
+        fn open_permission_settings(&self, sender: &NSControl) {
+            crate::permissions::open_settings(sender.tag() == tag::OPEN_ACCESSIBILITY);
         }
 
         #[unsafe(method(quitClicked:))]
@@ -102,9 +111,25 @@ impl MenuBarController {
     /// Opens the settings window (also used by `--show-settings`).
     pub fn open_settings(&self) {
         let window = self.settings_window();
+        self.refresh_permissions();
         window.center();
         NSApplication::sharedApplication(self.mtm()).activate();
         window.makeKeyAndOrderFront(None);
+    }
+
+    /// Permissions can be granted while the app runs, so the line is
+    /// refreshed every time the window opens.
+    fn refresh_permissions(&self) {
+        let label = self.ivars().permission_label.borrow().clone();
+        if let Some(label) = label {
+            let mark = |ok: bool| if ok { "✓ 許可済み" } else { "✕ 未許可" };
+            let text = format!(
+                "アクセシビリティ {}   画面収録 {}",
+                mark(crate::permissions::accessibility_granted()),
+                mark(objc2_core_graphics::CGPreflightScreenCaptureAccess()),
+            );
+            label.setStringValue(&NSString::from_str(&text));
+        }
     }
 
     fn settings_window(&self) -> Retained<NSWindow> {
@@ -133,7 +158,7 @@ impl MenuBarController {
         let config = config::get();
         let width = 380.0;
         let row_height = 30.0;
-        let rows = 7.0;
+        let rows = 9.0;
         let height = rows * row_height + 86.0;
 
         let window = unsafe {
@@ -295,6 +320,38 @@ impl MenuBarController {
         );
         view.addSubview(&debug);
         y -= row_height + 6.0;
+
+        let status = self.label(
+            "",
+            CGRect {
+                origin: CGPoint { x: 24.0, y: y + 4.0 },
+                size: CGSize { width: width - 48.0, height: 18.0 },
+            },
+        );
+        view.addSubview(&status);
+        *self.ivars().permission_label.borrow_mut() = Some(status);
+        y -= 26.0;
+
+        for (title, tag, x) in [
+            ("アクセシビリティを開く", tag::OPEN_ACCESSIBILITY, 24.0),
+            ("画面収録を開く", tag::OPEN_SCREEN_RECORDING, 190.0),
+        ] {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(title),
+                    Some(&*self),
+                    Some(sel!(openPermissionSettings:)),
+                    mtm,
+                )
+            };
+            button.setFrame(CGRect {
+                origin: CGPoint { x, y },
+                size: CGSize { width: 160.0, height: 24.0 },
+            });
+            button.setTag(tag);
+            view.addSubview(&button);
+        }
+        y -= 34.0;
 
         let quit = unsafe {
             NSButton::buttonWithTitle_target_action(
