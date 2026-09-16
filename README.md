@@ -9,8 +9,10 @@ System Settings > Keyboard > Dictionary (via the same private
 updates live as you move the cursor, and appears up-and-left of it so it
 never covers the text being captured. Tap the trigger again to switch it off.
 
-It lives in the menu bar: click its icon for settings (trigger key,
-dictionary, font, font size, open at login, debug mode) and Quit.
+It lives in the menu bar: left-click its icon for the settings panel, which
+drops down beneath it (trigger key, dictionary, font, font size, open at
+login, debug mode); right-click it to quit. The icon is ringed while the
+popup is on and the capture/OCR pipeline is running.
 
 ## Install
 
@@ -37,17 +39,32 @@ granting them again.
   don't toggle anything, because a key press while the trigger is held
   cancels it. Other trigger choices are ⌘⇧ Command+Shift and ⌃⌘
   Command+Control.
-- **Settings** open from the menu-bar icon. Changes apply immediately -
-  including while the popup is up.
-- **Debug mode** keeps the popup visible for the whole session even when
-  OCR or the lookup comes up empty, pins it to the bottom-right of the
-  screen, and shows the captured strip with the OCR region boxed in red.
+- **The menu-bar icon** is ringed (a circle around the book) whenever the
+  popup is on, so it's clear the pipeline is running.
+- **Settings** drop down from the menu-bar icon on a left click, the way the
+  sound and Wi-Fi panels do. Edits are only applied by **設定を保存**;
+  **キャンセル** discards them.
+- **Quit** from the right-click menu on the menu-bar icon.
+- **Debug mode** keeps the popup on screen continuously - pinned to the
+  bottom-right, refreshed on a timer, regardless of the trigger key - and
+  puts a status block above the definition: whether the popup is on, whether
+  the trigger is down, how many events the tap has received and how many
+  times macOS switched it off, which permissions are granted, whether the
+  dictionary was found, what OCR read, and the update count and latency.
+  Below the text it shows the captured strip with the OCR region boxed in
+  red. It's the first thing to turn on when the trigger seems dead: an event
+  count stuck at 0 means the tap isn't receiving anything (Accessibility),
+  while a rising count with nothing on screen points at capture or lookup.
 
 ## How it works
 
 1. `CGEventTap` (Session, listen-only) watches `FlagsChanged` (the trigger
    pressed/released), `MouseMoved`, and key/mouse presses - the last only to
-   tell a trigger *tap* from a shortcut like ⌘C, which cancels it. The tap only records the latest
+   tell a trigger *tap* from a shortcut like ⌘C, which cancels it. macOS
+   switches a tap off if its callback ever runs long, so the two
+   `TapDisabled` events are handled by switching it straight back on;
+   without that the app just stops responding to the trigger until it's
+   relaunched. The tap only records the latest
    cursor position; steps 2-4 run on a background worker thread
    (`src/worker.rs`) that always works on the newest position, dropping
    any it didn't get to, so a slow step never builds up a backlog of stale

@@ -140,20 +140,7 @@ impl Popup {
         // expensive part of a refresh for a long entry (tens of ms each), so
         // they only happen when the definition changes; moving over the same
         // word just repositions the window and redraws the capture.
-        let cached = self
-            .layout
-            .borrow()
-            .as_ref()
-            .filter(|(h, ..)| h == html)
-            .map(|&(_, w, h)| (w, h));
-        let (label_w, label_h) = match cached {
-            Some(size) => size,
-            None => {
-                let size = self.set_text(html);
-                *self.layout.borrow_mut() = Some((html.to_string(), size.0, size.1));
-                size
-            }
-        };
+        let (label_w, label_h) = self.layout_for(html);
 
         // The captured strip is a debugging view, shown only in debug mode.
         let (img_w, img_h) = if self.debug.get() {
@@ -232,6 +219,62 @@ impl Popup {
         };
         self.window.setFrame_display(frame, true);
         self.window.orderFrontRegardless();
+    }
+
+    /// Shows the popup pinned to the bottom-right with text only and no
+    /// capture view. Debug mode uses this to get its status on screen even
+    /// when the pipeline produces no frames at all - which is exactly the
+    /// case worth seeing, since it means capture or OCR is failing.
+    pub fn show_text(&self, html: &str) {
+        let (label_w, label_h) = self.layout_for(html);
+        self.image_view.setHidden(true);
+        let win_w = label_w + PADDING * 2.0;
+        let win_h = label_h + PADDING * 2.0;
+        self.label.setFrame(CGRect {
+            origin: CGPoint {
+                x: PADDING,
+                y: PADDING,
+            },
+            size: CGSize {
+                width: label_w,
+                height: label_h,
+            },
+        });
+        let bounds = main_screen_frame(self.mtm);
+        self.window.setFrame_display(
+            CGRect {
+                origin: CGPoint {
+                    x: bounds.origin.x + bounds.size.width - win_w - DEBUG_MARGIN,
+                    y: bounds.origin.y + DEBUG_MARGIN,
+                },
+                size: CGSize {
+                    width: win_w,
+                    height: win_h,
+                },
+            },
+            true,
+        );
+        self.window.orderFrontRegardless();
+    }
+
+    /// The measured `(width, height)` for `html`, reusing the last
+    /// measurement when the text hasn't changed - parsing the HTML and
+    /// laying it out are tens of milliseconds for a long entry.
+    fn layout_for(&self, html: &str) -> (f64, f64) {
+        let cached = self
+            .layout
+            .borrow()
+            .as_ref()
+            .filter(|(h, ..)| h == html)
+            .map(|&(_, w, h)| (w, h));
+        match cached {
+            Some(size) => size,
+            None => {
+                let size = self.set_text(html);
+                *self.layout.borrow_mut() = Some((html.to_string(), size.0, size.1));
+                size
+            }
+        }
     }
 
     /// Applies changed settings: the debug view comes and goes, and a new
@@ -378,6 +421,29 @@ fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
         .or_else(|| NSScreen::screens(mtm).iter().next())
         .map(|s| s.frame().size.height)
         .unwrap_or(1080.0)
+}
+
+/// The frame of the screen with keyboard focus, for the debug popup when
+/// there's no cursor position to place it against.
+fn main_screen_frame(mtm: MainThreadMarker) -> CGRect {
+    NSScreen::mainScreen(mtm)
+        .or_else(|| NSScreen::screens(mtm).iter().next())
+        .map(|s| s.frame())
+        .unwrap_or(CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 1920.0,
+                height: 1080.0,
+            },
+        })
+}
+
+/// The cursor's position in the Quartz global coordinates the pipeline
+/// uses (origin top-left, y-down), for the debug mode's timer, which has no
+/// event to read a position from.
+pub fn cursor_position(mtm: MainThreadMarker) -> (f64, f64) {
+    let point = objc2_app_kit::NSEvent::mouseLocation();
+    (point.x, primary_screen_height(mtm) - point.y)
 }
 
 /// The screen frame (Cocoa coordinates) containing `(x, y)`, or a

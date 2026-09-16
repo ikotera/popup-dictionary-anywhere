@@ -19,6 +19,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use core_foundation::base::TCFType;
+use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 use core_graphics::event::{
     CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventType, CallbackResult, EventField,
@@ -50,23 +52,97 @@ struct AppState {
     /// key press or click while holding it means the user is typing a
     /// shortcut, not tapping the trigger.
     tap_pending: Cell<bool>,
+    /// Counters and timestamps the debug popup reports. The event ones are
+    /// what tell a dead event tap (nothing arrives at all) apart from a
+    /// trigger that is seen but never completes a tap.
+    flags_events: Cell<u64>,
+    mouse_events: Cell<u64>,
+    last_event_at: Cell<Option<Instant>>,
+    frames: Cell<u64>,
+    last_frame_at: Cell<Option<Instant>>,
+    /// Whether the event tap was installed, and whether the configured
+    /// dictionary was found.
+    tap_ok: Cell<bool>,
+    dict_ok: Cell<bool>,
+    /// How many times macOS has switched the tap off behind our back.
+    tap_disabled: Cell<u64>,
+    /// Whether the debug refresh timer is already scheduled.
+    tick_scheduled: Cell<bool>,
+}
+
+impl AppState {
+    fn new(popup: Popup, worker: Worker) -> Self {
+        Self {
+            popup,
+            worker,
+            active: Cell::new(false),
+            epoch: Cell::new(0),
+            trigger_held: Cell::new(false),
+            tap_pending: Cell::new(false),
+            flags_events: Cell::new(0),
+            mouse_events: Cell::new(0),
+            last_event_at: Cell::new(None),
+            frames: Cell::new(0),
+            last_frame_at: Cell::new(None),
+            tap_ok: Cell::new(false),
+            dict_ok: Cell::new(dictionary_available()),
+            tap_disabled: Cell::new(0),
+            tick_scheduled: Cell::new(false),
+        }
+    }
+}
+
+/// Whether the configured dictionary is one of the installed ones.
+fn dictionary_available() -> bool {
+    let name = config::get().dictionary;
+    DictionaryServices::load()
+        .dictionaries
+        .iter()
+        .any(|d| d.short_name == name)
 }
 
 thread_local! {
     /// The app state, reachable from worker results delivered to the main
     /// thread and from the settings window.
     static APP: RefCell<Option<Rc<AppState>>> = const { RefCell::new(None) };
+    /// The installed tap's mach port, so the callback can switch the tap
+    /// back on after macOS disables it.
+    static TAP_PORT: Cell<*mut std::ffi::c_void> =
+        const { Cell::new(std::ptr::null_mut()) };
 }
 
-/// Called by the settings window after any setting changes.
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    /// `CGEventTapEnable`, taking the tap's `CFMachPortRef`. The
+    /// `core-graphics` crate declares this privately and only exposes it
+    /// through `CGEventTap::enable`, which the callback can't reach.
+    fn CGEventTapEnable(tap: *mut std::ffi::c_void, enable: bool);
+}
+
+/// Called by the settings panel after the settings are saved.
 pub fn settings_changed() {
     if let Some(app) = APP.with(|a| a.borrow().clone()) {
-        app.popup.reload_settings(config::get().debug);
+        let debug = config::get().debug;
+        app.popup.reload_settings(debug);
+        app.dict_ok.set(dictionary_available());
+        if !debug && !app.active.get() {
+            app.popup.hide();
+        }
+        app.start_debug_tick();
         if app.active.get() {
             app.worker.request_repeat();
         }
+        menubar::set_running(app.active.get() || debug);
     }
 }
+
+/// How often the debug popup refreshes itself. It runs off a timer rather
+/// than off cursor movement so it shows up - and keeps updating - even when
+/// no events are arriving, which is the failure it exists to diagnose.
+const DEBUG_TICK: Duration = Duration::from_millis(400);
+/// How long without a frame before the debug popup falls back to showing
+/// the status on its own.
+const FRAME_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// Left/right Command, Shift, Control and Option keycodes.
 const MODIFIER_KEYCODES: [i64; 8] = [54, 55, 56, 60, 59, 62, 58, 61];
@@ -85,24 +161,149 @@ fn trigger_held(flags: CGEventFlags) -> bool {
 }
 
 impl AppState {
+    fn debug(&self) -> bool {
+        config::get().debug
+    }
+
+    /// Whether the pipeline should be running: the user switched the popup
+    /// on, or debug mode is keeping it up regardless.
+    fn running(&self) -> bool {
+        self.active.get() || self.debug()
+    }
+
     /// Switches the popup on or off. On, it follows the cursor until it's
-    /// switched off again.
+    /// switched off again. In debug mode the popup itself stays up either
+    /// way, and this only changes what the status block reports.
     fn toggle(&self, x: f64, y: f64) {
         let active = !self.active.get();
         self.active.set(active);
+        menubar::set_running(self.running());
         if active {
             self.epoch.set(self.epoch.get() + 1);
             self.worker.request(x, y, self.epoch.get());
         } else {
             self.worker.cancel();
-            self.popup.hide();
+            if !self.debug() {
+                self.popup.hide();
+            }
         }
+    }
+
+    /// Starts the debug refresh timer if debug mode is on and it isn't
+    /// already running.
+    fn start_debug_tick(&self) {
+        if self.debug() && !self.tick_scheduled.replace(true) {
+            schedule_debug_tick();
+        }
+    }
+
+    /// One debug refresh: ask for a frame at wherever the cursor is, and if
+    /// none has arrived recently, put the status up on its own.
+    fn debug_tick(&self, mtm: MainThreadMarker) {
+        let (x, y) = popup::cursor_position(mtm);
+        self.worker.request(x, y, self.epoch.get());
+        let stale = self
+            .last_frame_at
+            .get()
+            .is_none_or(|t| t.elapsed() > FRAME_TIMEOUT);
+        if stale {
+            let rows = self.debug_status(None, x, y, None);
+            let body = format::plain_html("（画面を読み取れていません。画面収録の許可を確認してください）");
+            self.popup.show_text(&format::with_debug_status(&rows, &body));
+        }
+    }
+
+    /// The `label: value` lines the debug popup shows above the definition.
+    fn debug_status(
+        &self,
+        content: Option<&Content>,
+        x: f64,
+        y: f64,
+        latency_ms: Option<f64>,
+    ) -> Vec<(&'static str, String)> {
+        let config = config::get();
+        let yes_no = |b: bool| if b { "はい" } else { "いいえ" };
+        let mark = |b: bool| if b { "許可済み" } else { "未許可" };
+        let last_event = match self.last_event_at.get() {
+            Some(t) => format!("{:.1}秒前", t.elapsed().as_secs_f64()),
+            None => "一度も受信していません".to_string(),
+        };
+        let recognized = match content {
+            None => "フレームなし".to_string(),
+            Some(Content::Definition(_)) => "定義を表示中".to_string(),
+            Some(Content::NoEntry(phrase)) => format!("{phrase:?} は辞書に該当なし"),
+            Some(Content::NoWord) => "カーソル位置に文字を検出できず".to_string(),
+        };
+        vec![
+            (
+                "表示",
+                format!(
+                    "{}（デバッグモードのため常時表示）",
+                    if self.active.get() { "ON" } else { "OFF" }
+                ),
+            ),
+            (
+                "起動キー",
+                format!(
+                    "{}／押下中 {}／タップ判定中 {}",
+                    config.trigger.label(),
+                    yes_no(self.trigger_held.get()),
+                    yes_no(self.tap_pending.get()),
+                ),
+            ),
+            (
+                "イベントタップ",
+                format!(
+                    "{}／修飾キー {} 件、マウス {} 件、最終受信 {}／OSによる無効化 {} 回",
+                    if self.tap_ok.get() { "登録済み" } else { "未登録" },
+                    self.flags_events.get(),
+                    self.mouse_events.get(),
+                    last_event,
+                    self.tap_disabled.get(),
+                ),
+            ),
+            (
+                "許可",
+                format!(
+                    "アクセシビリティ {}／画面収録 {}",
+                    mark(permissions::accessibility_granted()),
+                    mark(CGPreflightScreenCaptureAccess()),
+                ),
+            ),
+            (
+                "辞書",
+                format!(
+                    "{}{}",
+                    config.dictionary,
+                    if self.dict_ok.get() {
+                        ""
+                    } else {
+                        "（インストールされていません）"
+                    }
+                ),
+            ),
+            ("カーソル", format!("{x:.0}, {y:.0}")),
+            ("認識", recognized),
+            (
+                "更新",
+                match latency_ms {
+                    Some(ms) => format!("{} 回／直近の遅延 {ms:.0} ms", self.frames.get()),
+                    None => format!("{} 回", self.frames.get()),
+                },
+            ),
+            (
+                "表示設定",
+                format!("{} {:.0} pt", config.font_family, config.font_size),
+            ),
+        ]
     }
 
     /// Tracks the trigger across `FlagsChanged` events, toggling on a tap -
     /// the trigger pressed and released with nothing else in between - so
     /// ordinary shortcuts like ⌘C don't switch the popup on and off.
     fn flags_changed(&self, flags: CGEventFlags, x: f64, y: f64) {
+        self.flags_events.set(self.flags_events.get() + 1);
+        self.last_event_at.set(Some(Instant::now()));
         let held = trigger_held(flags);
         if held && !self.trigger_held.get() {
             self.trigger_held.set(true);
@@ -120,30 +321,73 @@ impl AppState {
         self.tap_pending.set(false);
     }
 
+    /// Switches the event tap back on after macOS disabled it.
+    fn reenable_tap(&self) {
+        self.tap_disabled.set(self.tap_disabled.get() + 1);
+        let port = TAP_PORT.with(|port| port.get());
+        if !port.is_null() {
+            unsafe { CGEventTapEnable(port, true) };
+        }
+    }
+
     fn mouse_moved(&self, x: f64, y: f64) {
-        if self.active.get() {
+        self.mouse_events.set(self.mouse_events.get() + 1);
+        self.last_event_at.set(Some(Instant::now()));
+        if self.running() {
             self.worker.request(x, y, self.epoch.get());
         }
     }
 
     /// Shows a frame the worker finished (main thread).
     fn show_frame(&self, frame: Frame) {
-        if !self.active.get() || frame.epoch != self.epoch.get() {
+        let debug = self.debug();
+        if !self.running() || frame.epoch != self.epoch.get() {
             return;
         }
-        let debug = config::get().debug;
+        self.frames.set(self.frames.get() + 1);
+        self.last_frame_at.set(Some(Instant::now()));
+        let latency = frame.requested_at.elapsed().as_secs_f64() * 1000.0;
         let size = frame.rect.size;
-        let html = match frame.content {
-            Content::Definition(html) => html,
-            Content::NoEntry(phrase) if debug => {
-                format::plain_html(&format!("(no dictionary entry for {phrase:?})"))
+        let body = match &frame.content {
+            Content::Definition(html) => Some(html.clone()),
+            Content::NoEntry(phrase) if debug => Some(format::plain_html(&format!(
+                "（辞書に {phrase:?} の項目がありません）"
+            ))),
+            Content::NoWord if debug => {
+                Some(format::plain_html("（カーソル位置に文字が見つかりません）"))
             }
-            Content::NoWord if debug => format::plain_html("(no word here)"),
-            _ => return self.popup.hide(),
+            _ => None,
+        };
+        let Some(body) = body else {
+            return self.popup.hide();
+        };
+        let html = if debug {
+            let rows = self.debug_status(Some(&frame.content), frame.x, frame.y, Some(latency));
+            format::with_debug_status(&rows, &body)
+        } else {
+            body
         };
         self.popup
             .show(frame.x, frame.y, &html, &frame.image, size, frame.nx, frame.region);
     }
+}
+
+/// Re-arms the debug refresh timer for as long as debug mode is on.
+fn schedule_debug_tick() {
+    let when = dispatch2::DispatchTime::try_from(DEBUG_TICK).unwrap();
+    let _ = dispatch2::DispatchQueue::main().after(when, move || {
+        let Some(app) = APP.with(|a| a.borrow().clone()) else {
+            return;
+        };
+        if !app.debug() {
+            app.tick_scheduled.set(false);
+            return;
+        }
+        if let Some(mtm) = MainThreadMarker::new() {
+            app.debug_tick(mtm);
+        }
+        schedule_debug_tick();
+    });
 }
 
 /// One-shot pipeline test: capture+OCR+lookup at a fixed screen point and
@@ -451,12 +695,12 @@ fn main() {
         // Opens the settings window directly, without the event tap.
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        let menu_bar = menubar::install(mtm);
-        menu_bar.0.open_settings();
-        // Fixed position so screenshots of it are reproducible.
-        if let Some(window) = objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter().next() {
-            window.setFrameOrigin(objc2_core_foundation::CGPoint { x: 80.0, y: 900.0 });
-        }
+        // Kept alive for the lifetime of the app.
+        let _menu_bar = menubar::install(mtm);
+        // The panel hangs off the status item, which only has a window once
+        // the run loop has had a turn - the same as when it's clicked.
+        let when = dispatch2::DispatchTime::try_from(Duration::from_millis(300)).unwrap();
+        let _ = dispatch2::DispatchQueue::main().after(when, menubar::open_settings);
         app.run();
         return;
     }
@@ -509,52 +753,64 @@ fn main() {
             }
         },
     );
-    let state = Rc::new(AppState {
-        popup: Popup::new(mtm, config.debug),
-        worker,
-        active: Cell::new(false),
-        epoch: Cell::new(0),
-        trigger_held: Cell::new(false),
-        tap_pending: Cell::new(false),
-    });
+    let state = Rc::new(AppState::new(Popup::new(mtm, config.debug), worker));
     APP.with(|a| *a.borrow_mut() = Some(state.clone()));
     // Kept alive for the lifetime of the app.
     let _menu_bar = menubar::install(mtm);
+    // Debug mode shows the popup from the start, without waiting for the
+    // trigger, so the status is on screen even if the trigger never works.
+    state.epoch.set(1);
+    state.start_debug_tick();
+    menubar::set_running(state.running());
 
-    let result = CGEventTap::with_enabled(
-        CGEventTapLocation::Session,
-        CGEventTapPlacement::HeadInsertEventTap,
-        CGEventTapOptions::ListenOnly,
-        vec![
-            CGEventType::FlagsChanged,
-            CGEventType::MouseMoved,
-            CGEventType::KeyDown,
-            CGEventType::LeftMouseDown,
-            CGEventType::RightMouseDown,
-        ],
-        |_proxy, etype, event| {
-            let loc = event.location();
-            match etype {
-                CGEventType::FlagsChanged => state.flags_changed(event.get_flags(), loc.x, loc.y),
-                CGEventType::MouseMoved => state.mouse_moved(loc.x, loc.y),
-                CGEventType::KeyDown => {
-                    // Modifier keys arrive as FlagsChanged; a KeyDown for one
-                    // is something synthetic, and shouldn't count as "the
-                    // user typed a shortcut".
-                    let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
-                    if !MODIFIER_KEYCODES.contains(&keycode) {
-                        state.other_input();
+    // SAFETY: the tap is only added to this thread's run loop and is never
+    // handed to other code, so the callback - which captures a non-Send
+    // `Rc<AppState>` - can only run on this thread, and the tap is dropped
+    // at the end of `main`, before `state` goes away.
+    let tap = unsafe {
+        CGEventTap::new_unchecked(
+            CGEventTapLocation::Session,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::ListenOnly,
+            vec![
+                CGEventType::FlagsChanged,
+                CGEventType::MouseMoved,
+                CGEventType::KeyDown,
+                CGEventType::LeftMouseDown,
+                CGEventType::RightMouseDown,
+            ],
+            |_proxy, etype, event| {
+                let loc = event.location();
+                match etype {
+                    CGEventType::FlagsChanged => {
+                        state.flags_changed(event.get_flags(), loc.x, loc.y)
                     }
+                    CGEventType::MouseMoved => state.mouse_moved(loc.x, loc.y),
+                    CGEventType::KeyDown => {
+                        // Modifier keys arrive as FlagsChanged; a KeyDown for one
+                        // is something synthetic, and shouldn't count as "the
+                        // user typed a shortcut".
+                        let keycode =
+                            event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+                        if !MODIFIER_KEYCODES.contains(&keycode) {
+                            state.other_input();
+                        }
+                    }
+                    CGEventType::LeftMouseDown | CGEventType::RightMouseDown => state.other_input(),
+                    // macOS switches a tap off if its callback ever takes too
+                    // long (or after certain user input) and tells it so
+                    // through these. Nothing else says the trigger has gone
+                    // dead, so without switching it back on the app just
+                    // silently stops responding until it's relaunched.
+                    CGEventType::TapDisabledByTimeout
+                    | CGEventType::TapDisabledByUserInput => state.reenable_tap(),
+                    _ => {}
                 }
-                CGEventType::LeftMouseDown | CGEventType::RightMouseDown => state.other_input(),
-                _ => {}
-            }
-            CallbackResult::Keep
-        },
-        || app.run(),
-    );
-
-    if result.is_err() {
+                CallbackResult::Keep
+            },
+        )
+    };
+    let Ok(tap) = tap else {
         // Without the tap the trigger can't work, but the menu-bar item and
         // its settings still should - the user needs them to find out why.
         eprintln!(
@@ -564,12 +820,21 @@ fn main() {
         permissions::show_missing_permissions_alert(mtm, false, screen);
         app.run();
         return;
-    }
+    };
+    let source = tap
+        .mach_port()
+        .create_runloop_source(0)
+        .expect("run loop source");
+    CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+    tap.enable();
+    TAP_PORT.with(|port| port.set(tap.mach_port().as_concrete_TypeRef().cast()));
+    state.tap_ok.set(true);
     // The tap is in place, but without Screen Recording there's nothing to
     // read - and that permission only takes effect after a relaunch.
     if !screen {
         permissions::show_missing_permissions_alert(mtm, trusted, false);
     }
+    app.run();
 }
 
 /// `--bench-live X Y [SECONDS] [PNG]`: drives the real worker and popup with
@@ -648,14 +913,9 @@ fn run_bench_live(mtm: MainThreadMarker, args: &[String], debug: bool, fast_ocr:
             }
         },
     );
-    let state = Rc::new(AppState {
-        popup: Popup::new(mtm, debug),
-        worker,
-        active: Cell::new(true),
-        epoch: Cell::new(1),
-        trigger_held: Cell::new(false),
-        tap_pending: Cell::new(false),
-    });
+    let state = Rc::new(AppState::new(Popup::new(mtm, debug), worker));
+    state.active.set(true);
+    state.epoch.set(1);
     APP.with(|a| *a.borrow_mut() = Some(state));
 
     // A dispatch-queue feed stands in for the event tap, delivering

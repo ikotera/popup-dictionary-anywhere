@@ -137,6 +137,30 @@ pub fn plain_html(text: &str) -> String {
     wrap(&escape(text))
 }
 
+/// Debug mode: puts a `label: value` status block above the body of
+/// `html` (a document this module produced), so what the app currently
+/// thinks is going on is visible next to what it managed to look up.
+pub fn with_debug_status(rows: &[(&str, String)], html: &str) -> String {
+    let (body_size, ..) = sizes();
+    let mut block = format!(
+        "<div style=\"font-size:{:.0}px;color:{GRAY};\">",
+        (body_size - 1.0).max(9.0)
+    );
+    for (label, value) in rows {
+        block.push_str(&format!(
+            "<div><span style=\"color:{SENSE_GREEN};\">{}</span>&nbsp;{}</div>",
+            escape(label),
+            escape(value)
+        ));
+    }
+    block.push_str("</div><hr style=\"border:none;border-top:1px solid #444;margin:6px 0;\">");
+    // `wrap` always opens the document with a literal `<body>`.
+    match html.split_once("<body>") {
+        Some((head, rest)) => format!("{head}<body>{block}{rest}"),
+        None => wrap(&block),
+    }
+}
+
 fn wrap(inner: &str) -> String {
     let (body_size, ..) = sizes();
     // NSAttributedString's HTML importer defaults to Latin-1 and mangles
