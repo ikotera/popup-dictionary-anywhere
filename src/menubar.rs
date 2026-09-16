@@ -6,7 +6,9 @@ use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{
+    AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSApplication, NSBezierPath, NSButton, NSColor, NSControl, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSFont, NSFontManager, NSImage, NSMenu, NSMenuItem,
@@ -185,7 +187,9 @@ fn right_click(mtm: MainThreadMarker) -> bool {
     matches!(
         event.r#type(),
         NSEventType::RightMouseUp | NSEventType::RightMouseDown
-    ) || event.modifierFlags().contains(NSEventModifierFlags::Control)
+    ) || event
+        .modifierFlags()
+        .contains(NSEventModifierFlags::Control)
 }
 
 impl MenuBarController {
@@ -262,7 +266,13 @@ impl MenuBarController {
     fn refresh_permissions(&self) {
         let label = self.ivars().permission_label.borrow().clone();
         if let Some(label) = label {
-            let mark = |ok: bool| if ok { "✓ 許可済み" } else { "✕ 未許可" };
+            let mark = |ok: bool| {
+                if ok {
+                    "✓ 許可済み"
+                } else {
+                    "✕ 未許可"
+                }
+            };
             let text = format!(
                 "アクセシビリティ {}   画面収録 {}",
                 mark(crate::permissions::accessibility_granted()),
@@ -402,7 +412,10 @@ impl MenuBarController {
             let text = self.label(
                 label,
                 CGRect {
-                    origin: CGPoint { x: 24.0, y: y + 3.0 },
+                    origin: CGPoint {
+                        x: 24.0,
+                        y: y + 3.0,
+                    },
                     size: CGSize {
                         width: label_w,
                         height: 20.0,
@@ -533,7 +546,10 @@ impl MenuBarController {
         let status = self.label(
             "",
             CGRect {
-                origin: CGPoint { x: 24.0, y: y + 4.0 },
+                origin: CGPoint {
+                    x: 24.0,
+                    y: y + 4.0,
+                },
                 size: CGSize {
                     width: width - 48.0,
                     height: 18.0,
@@ -649,7 +665,9 @@ impl MenuBarController {
         };
         match tag {
             tag::TRIGGER => {
-                draft.trigger = *Trigger::ALL.get(index() as usize).unwrap_or(&Trigger::Command);
+                draft.trigger = *Trigger::ALL
+                    .get(index() as usize)
+                    .unwrap_or(&Trigger::Command);
             }
             tag::DICTIONARY => {
                 if let Some(name) = self.ivars().dictionaries.borrow().get(index() as usize) {

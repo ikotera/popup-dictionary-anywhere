@@ -173,7 +173,11 @@ impl Popup {
             origin: CGPoint {
                 x: PADDING,
                 // Above the debug image when there is one, else just inset.
-                y: if self.debug.get() { PADDING * 2.0 + img_h } else { PADDING },
+                y: if self.debug.get() {
+                    PADDING * 2.0 + img_h
+                } else {
+                    PADDING
+                },
             },
             size: CGSize {
                 width: label_w,
@@ -323,7 +327,6 @@ impl Popup {
         self.window.orderOut(None);
     }
 
-
     /// Captures the popup window's own on-screen content (even if it's
     /// occluded by other windows) and copies it to the general pasteboard,
     /// for reporting OCR bugs.
@@ -371,7 +374,11 @@ impl Popup {
 pub fn html_to_attributed_string(html: &str) -> Option<Retained<NSAttributedString>> {
     let data = NSData::with_bytes(html.as_bytes());
     let attributed = unsafe {
-        NSAttributedString::initWithHTML_documentAttributes(NSAttributedString::alloc(), &data, None)
+        NSAttributedString::initWithHTML_documentAttributes(
+            NSAttributedString::alloc(),
+            &data,
+            None,
+        )
     }?;
     Some(with_display_font(&attributed))
 }
@@ -389,9 +396,8 @@ fn with_display_font(attributed: &NSAttributedString) -> Retained<NSAttributedSt
     let mut i = 0usize;
     while i < styled.length() {
         let mut range = NSRange::new(0, 0);
-        let font = unsafe {
-            styled.attribute_atIndex_effectiveRange(NSFontAttributeName, i, &mut range)
-        };
+        let font =
+            unsafe { styled.attribute_atIndex_effectiveRange(NSFontAttributeName, i, &mut range) };
         let size = font
             .and_then(|f| f.downcast::<NSFont>().ok())
             .map(|f| f.pointSize())

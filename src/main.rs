@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use core_foundation::base::TCFType;
-use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
 use core_graphics::event::{
     CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
     CGEventType, CallbackResult, EventField,
@@ -64,6 +64,11 @@ struct AppState {
     /// dictionary was found.
     tap_ok: Cell<bool>,
     dict_ok: Cell<bool>,
+    /// Whether Screen Recording is granted. Without it the capture quietly
+    /// succeeds and returns the desktop picture with every other app's
+    /// windows missing, so this has to be checked rather than inferred
+    /// from a failed capture.
+    screen_ok: Cell<bool>,
     /// How many times macOS has switched the tap off behind our back.
     tap_disabled: Cell<u64>,
     /// Whether the debug refresh timer is already scheduled.
@@ -86,6 +91,7 @@ impl AppState {
             last_frame_at: Cell::new(None),
             tap_ok: Cell::new(false),
             dict_ok: Cell::new(dictionary_available()),
+            screen_ok: Cell::new(CGPreflightScreenCaptureAccess()),
             tap_disabled: Cell::new(0),
             tick_scheduled: Cell::new(false),
         }
@@ -179,6 +185,7 @@ impl AppState {
         self.active.set(active);
         menubar::set_running(self.running());
         if active {
+            self.screen_ok.set(CGPreflightScreenCaptureAccess());
             self.epoch.set(self.epoch.get() + 1);
             self.worker.request(x, y, self.epoch.get());
         } else {
@@ -200,6 +207,7 @@ impl AppState {
     /// One debug refresh: ask for a frame at wherever the cursor is, and if
     /// none has arrived recently, put the status up on its own.
     fn debug_tick(&self, mtm: MainThreadMarker) {
+        self.screen_ok.set(CGPreflightScreenCaptureAccess());
         let (x, y) = popup::cursor_position(mtm);
         self.worker.request(x, y, self.epoch.get());
         let stale = self
@@ -208,8 +216,16 @@ impl AppState {
             .is_none_or(|t| t.elapsed() > FRAME_TIMEOUT);
         if stale {
             let rows = self.debug_status(None, x, y, None);
-            let body = format::plain_html("（画面を読み取れていません。画面収録の許可を確認してください）");
-            self.popup.show_text(&format::with_debug_status(&rows, &body));
+            let body = if self.screen_ok.get() {
+                format::warning_html(
+                    "画面を読み取れていません",
+                    &["カーソル周辺のキャプチャが返ってきません。"],
+                )
+            } else {
+                self.screen_permission_html()
+            };
+            self.popup
+                .show_text(&format::with_debug_status(&rows, &body));
         }
     }
 
@@ -220,10 +236,12 @@ impl AppState {
         x: f64,
         y: f64,
         latency_ms: Option<f64>,
-    ) -> Vec<(&'static str, String)> {
+    ) -> Vec<(&'static str, String, bool)> {
         let config = config::get();
         let yes_no = |b: bool| if b { "はい" } else { "いいえ" };
         let mark = |b: bool| if b { "許可済み" } else { "未許可" };
+        let accessibility = permissions::accessibility_granted();
+        let screen = self.screen_ok.get();
         let last_event = match self.last_event_at.get() {
             Some(t) => format!("{:.1}秒前", t.elapsed().as_secs_f64()),
             None => "一度も受信していません".to_string(),
@@ -234,6 +252,7 @@ impl AppState {
             Some(Content::NoEntry(phrase)) => format!("{phrase:?} は辞書に該当なし"),
             Some(Content::NoWord) => "カーソル位置に文字を検出できず".to_string(),
         };
+        let no_events = self.tap_ok.get() && self.last_event_at.get().is_none();
         vec![
             (
                 "表示",
@@ -241,6 +260,7 @@ impl AppState {
                     "{}（デバッグモードのため常時表示）",
                     if self.active.get() { "ON" } else { "OFF" }
                 ),
+                false,
             ),
             (
                 "起動キー",
@@ -250,25 +270,32 @@ impl AppState {
                     yes_no(self.trigger_held.get()),
                     yes_no(self.tap_pending.get()),
                 ),
+                false,
             ),
             (
                 "イベントタップ",
                 format!(
                     "{}／修飾キー {} 件、マウス {} 件、最終受信 {}／OSによる無効化 {} 回",
-                    if self.tap_ok.get() { "登録済み" } else { "未登録" },
+                    if self.tap_ok.get() {
+                        "登録済み"
+                    } else {
+                        "未登録"
+                    },
                     self.flags_events.get(),
                     self.mouse_events.get(),
                     last_event,
                     self.tap_disabled.get(),
                 ),
+                !self.tap_ok.get() || no_events,
             ),
             (
                 "許可",
                 format!(
                     "アクセシビリティ {}／画面収録 {}",
-                    mark(permissions::accessibility_granted()),
-                    mark(CGPreflightScreenCaptureAccess()),
+                    mark(accessibility),
+                    mark(screen),
                 ),
+                !accessibility || !screen,
             ),
             (
                 "辞書",
@@ -281,21 +308,40 @@ impl AppState {
                         "（インストールされていません）"
                     }
                 ),
+                !self.dict_ok.get(),
             ),
-            ("カーソル", format!("{x:.0}, {y:.0}")),
-            ("認識", recognized),
+            ("カーソル", format!("{x:.0}, {y:.0}"), false),
+            ("認識", recognized, false),
             (
                 "更新",
                 match latency_ms {
                     Some(ms) => format!("{} 回／直近の遅延 {ms:.0} ms", self.frames.get()),
                     None => format!("{} 回", self.frames.get()),
                 },
+                false,
             ),
             (
                 "表示設定",
                 format!("{} {:.0} pt", config.font_family, config.font_size),
+                false,
             ),
         ]
+    }
+
+    /// The message shown instead of a definition when Screen Recording is
+    /// missing. The capture still "works" without it - it just comes back
+    /// as the desktop picture with every other window absent - so nothing
+    /// else would tell the user why only blank wallpaper gets read.
+    fn screen_permission_html(&self) -> String {
+        format::warning_html(
+            "画面収録が許可されていません",
+            &[
+                "他のウィンドウの文字を読み取れず、デスクトップの背景だけが取り込まれています。",
+                "システム設定 > プライバシーとセキュリティ > 画面収録 で",
+                "「どこでもポップアップ辞書」を追加して有効にしてください。",
+                "その後、メニューバーのアイコンを右クリックして終了し、開き直す必要があります。",
+            ],
+        )
     }
 
     /// Tracks the trigger across `FlagsChanged` events, toggling on a tap -
@@ -348,15 +394,19 @@ impl AppState {
         self.last_frame_at.set(Some(Instant::now()));
         let latency = frame.requested_at.elapsed().as_secs_f64() * 1000.0;
         let size = frame.rect.size;
-        let body = match &frame.content {
-            Content::Definition(html) => Some(html.clone()),
-            Content::NoEntry(phrase) if debug => Some(format::plain_html(&format!(
-                "（辞書に {phrase:?} の項目がありません）"
-            ))),
-            Content::NoWord if debug => {
-                Some(format::plain_html("（カーソル位置に文字が見つかりません）"))
+        let body = if !self.screen_ok.get() {
+            Some(self.screen_permission_html())
+        } else {
+            match &frame.content {
+                Content::Definition(html) => Some(html.clone()),
+                Content::NoEntry(phrase) if debug => Some(format::plain_html(&format!(
+                    "（辞書に {phrase:?} の項目がありません）"
+                ))),
+                Content::NoWord if debug => {
+                    Some(format::plain_html("（カーソル位置に文字が見つかりません）"))
+                }
+                _ => None,
             }
-            _ => None,
         };
         let Some(body) = body else {
             return self.popup.hide();
@@ -367,8 +417,15 @@ impl AppState {
         } else {
             body
         };
-        self.popup
-            .show(frame.x, frame.y, &html, &frame.image, size, frame.nx, frame.region);
+        self.popup.show(
+            frame.x,
+            frame.y,
+            &html,
+            &frame.image,
+            size,
+            frame.nx,
+            frame.region,
+        );
     }
 }
 
@@ -423,7 +480,10 @@ fn run_test_point(x: f64, y: f64, dict_name_arg: Option<String>) {
     let ny = 1.0 - (y - rect.origin.y) / rect.size.height;
     match ocr::word_and_phrase_at(&image, nx, ny) {
         Some(hit) => {
-            println!("OCR phrase candidate: {:?} region={:?}", hit.phrase, hit.region);
+            println!(
+                "OCR phrase candidate: {:?} region={:?}",
+                hit.phrase, hit.region
+            );
             match dict_services.find(&dict_name) {
                 Some(dict) => {
                     let entries = dcs::lookup_all(dict, &hit.phrase);
@@ -489,7 +549,10 @@ fn main() {
         // built from them, and the text that HTML renders back to.
         let word = args.get(2).expect("usage: --test-format WORD [dict]");
         let dict_services = DictionaryServices::load();
-        let dict_name = args.get(3).cloned().unwrap_or_else(|| config::get().dictionary);
+        let dict_name = args
+            .get(3)
+            .cloned()
+            .unwrap_or_else(|| config::get().dictionary);
         let Some(dict) = dict_services.find(&dict_name) else {
             println!("dictionary {dict_name:?} not found");
             return;
@@ -546,8 +609,14 @@ fn main() {
             .collect();
         let path = args.get(6).expect(usage);
         let rect = CGRect {
-            origin: CGPoint { x: nums[0], y: nums[1] },
-            size: CGSize { width: nums[2], height: nums[3] },
+            origin: CGPoint {
+                x: nums[0],
+                y: nums[1],
+            },
+            size: CGSize {
+                width: nums[2],
+                height: nums[3],
+            },
         };
         let image = capture::capture_rect(rect).expect("capture failed");
         let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
@@ -597,7 +666,13 @@ fn main() {
             );
         };
         time("capture", 10, &mut || {
-            capture::capture_region(400.0, 300.0, CAPTURE_LEFT_MARGIN, CAPTURE_WIDTH, CAPTURE_HEIGHT);
+            capture::capture_region(
+                400.0,
+                300.0,
+                CAPTURE_LEFT_MARGIN,
+                CAPTURE_WIDTH,
+                CAPTURE_HEIGHT,
+            );
         });
         time("ocr", 5, &mut || {
             ocr::word_and_phrase_at(&image, nx, 1.0 - ny);
@@ -657,7 +732,10 @@ fn main() {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let dict_services = DictionaryServices::load();
-        let dict_name = args.get(4).cloned().unwrap_or_else(|| config::get().dictionary);
+        let dict_name = args
+            .get(4)
+            .cloned()
+            .unwrap_or_else(|| config::get().dictionary);
         let Some((image, rect)) =
             capture::capture_region(x, y, CAPTURE_LEFT_MARGIN, CAPTURE_WIDTH, CAPTURE_HEIGHT)
         else {
@@ -726,7 +804,11 @@ fn main() {
         config.debug = true;
         config::set(config);
     }
-    if let Some(name) = args.get(1).cloned().or_else(|| std::env::var("MOUSE_DICT_NAME").ok()) {
+    if let Some(name) = args
+        .get(1)
+        .cloned()
+        .or_else(|| std::env::var("MOUSE_DICT_NAME").ok())
+    {
         let mut config = config::get();
         config.dictionary = name;
         config::set(config);
@@ -802,8 +884,9 @@ fn main() {
                     // through these. Nothing else says the trigger has gone
                     // dead, so without switching it back on the app just
                     // silently stops responding until it's relaunched.
-                    CGEventType::TapDisabledByTimeout
-                    | CGEventType::TapDisabledByUserInput => state.reenable_tap(),
+                    CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
+                        state.reenable_tap()
+                    }
                     _ => {}
                 }
                 CallbackResult::Keep
@@ -861,11 +944,15 @@ fn run_bench_live(mtm: MainThreadMarker, args: &[String], debug: bool, fast_ocr:
     // vertically centred on Y, so the sweep reads static text.
     let _text_window = args.get(5).map(|png| {
         use objc2::{AnyThread, MainThreadOnly};
-        use objc2_app_kit::{NSBackingStoreType, NSImage, NSImageView, NSWindow, NSWindowStyleMask};
+        use objc2_app_kit::{
+            NSBackingStoreType, NSImage, NSImageView, NSWindow, NSWindowStyleMask,
+        };
         use objc2_core_foundation::{CGPoint, CGRect};
-        let image =
-            NSImage::initWithContentsOfFile(NSImage::alloc(), &objc2_foundation::NSString::from_str(png))
-                .expect("can't load PNG");
+        let image = NSImage::initWithContentsOfFile(
+            NSImage::alloc(),
+            &objc2_foundation::NSString::from_str(png),
+        )
+        .expect("can't load PNG");
         let size = image.size();
         let primary_h = objc2_app_kit::NSScreen::screens(mtm)
             .iter()
@@ -937,13 +1024,18 @@ fn run_bench_live(mtm: MainThreadMarker, args: &[String], debug: bool, fast_ocr:
         }
         let app = APP.with(|a| a.borrow().clone()).unwrap();
         // Negative SECONDS holds the cursor still instead of sweeping.
-        let x = if secs < 0.0 { x0 } else { x0 + (t * 120.0) % 500.0 };
+        let x = if secs < 0.0 {
+            x0
+        } else {
+            x0 + (t * 120.0) % 500.0
+        };
         app.mouse_moved(x, y0);
         let when = dispatch2::DispatchTime::try_from(Duration::from_micros(8333)).unwrap();
         let _ = dispatch2::DispatchQueue::main().after(when, move || feed(start, x0, y0, secs));
     }
     // Start after the worker's warm-up, as a real trigger press would.
     let warm = dispatch2::DispatchTime::try_from(Duration::from_secs(2)).unwrap();
-    let _ = dispatch2::DispatchQueue::main().after(warm, move || feed(Instant::now(), x0, y0, secs));
+    let _ =
+        dispatch2::DispatchQueue::main().after(warm, move || feed(Instant::now(), x0, y0, secs));
     app.run();
 }

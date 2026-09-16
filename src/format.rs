@@ -40,6 +40,9 @@ const SENSE_GREEN: &str = "#a8e6a1";
 /// Everything supporting: pronunciation, inflections, bracketed asides,
 /// examples, 補 notes, field tags, cross-references.
 const GRAY: &str = "#b0b0b0";
+/// Something the user has to act on: a missing permission, a dictionary
+/// that isn't installed.
+const WARN: &str = "#ff9a9a";
 /// Text sizes, derived from the configured base size.
 fn sizes() -> (f64, f64, f64) {
     let base = crate::config::get().font_size;
@@ -137,19 +140,39 @@ pub fn plain_html(text: &str) -> String {
     wrap(&escape(text))
 }
 
+/// A problem the user has to fix (a missing permission) rather than a
+/// definition, so it reads as a warning instead of as a failed lookup.
+pub fn warning_html(title: &str, lines: &[&str]) -> String {
+    let (_, medium, _) = sizes();
+    let mut inner = format!(
+        "<div style=\"font-size:{medium:.0}px;color:{WARN};\">{}</div>",
+        escape(title)
+    );
+    for line in lines {
+        inner.push_str(&format!(
+            "<div style=\"margin-top:4px;\">{}</div>",
+            escape(line)
+        ));
+    }
+    wrap(&inner)
+}
+
 /// Debug mode: puts a `label: value` status block above the body of
 /// `html` (a document this module produced), so what the app currently
-/// thinks is going on is visible next to what it managed to look up.
-pub fn with_debug_status(rows: &[(&str, String)], html: &str) -> String {
+/// thinks is going on is visible next to what it managed to look up. A row
+/// flagged as a problem is coloured so it stands out from the rest.
+pub fn with_debug_status(rows: &[(&str, String, bool)], html: &str) -> String {
     let (body_size, ..) = sizes();
     let mut block = format!(
         "<div style=\"font-size:{:.0}px;color:{GRAY};\">",
         (body_size - 1.0).max(9.0)
     );
-    for (label, value) in rows {
+    for (label, value, problem) in rows {
         block.push_str(&format!(
-            "<div><span style=\"color:{SENSE_GREEN};\">{}</span>&nbsp;{}</div>",
+            "<div><span style=\"color:{SENSE_GREEN};\">{}</span>&nbsp;\
+             <span style=\"color:{};\">{}</span></div>",
             escape(label),
+            if *problem { WARN } else { GRAY },
             escape(value)
         ));
     }
@@ -322,9 +345,10 @@ fn body_html(text: &str) -> String {
     let mut out = String::new();
     let mut heading = None;
     for sense in parse_senses(text) {
-        let sense_heading = sense.category.as_ref().map(|category| {
-            format!("{}{category}", sense.group.clone().unwrap_or_default())
-        });
+        let sense_heading = sense
+            .category
+            .as_ref()
+            .map(|category| format!("{}{category}", sense.group.clone().unwrap_or_default()));
         if sense_heading.is_some() && sense_heading != heading {
             out.push_str(&format!(
                 "<div style=\"color:{SENSE_GREEN};font-size:{heading_size}px;\
@@ -341,7 +365,10 @@ fn body_html(text: &str) -> String {
         // Indent with non-breaking spaces: NSAttributedString's HTML
         // importer drops CSS margins (a `margin-left` div comes back with
         // zero paragraph indent), but keeps &nbsp;.
-        out.push_str(&format!("<div>&nbsp;&nbsp;{number}{}</div>", inline(&definition, false)));
+        out.push_str(&format!(
+            "<div>&nbsp;&nbsp;{number}{}</div>",
+            inline(&definition, false)
+        ));
         for example in examples {
             out.push_str(&format!(
                 "<div>&nbsp;&nbsp;&nbsp;&nbsp;{}</div>",
@@ -373,7 +400,10 @@ fn split_examples(text: &str) -> (String, Vec<String>) {
     }
     parts.push(current);
     let mut parts = parts.into_iter().map(|p| p.trim().to_string());
-    (parts.next().unwrap_or_default(), parts.filter(|p| !p.is_empty()).collect())
+    (
+        parts.next().unwrap_or_default(),
+        parts.filter(|p| !p.is_empty()).collect(),
+    )
 }
 
 /// Escapes sense text and marks up what the web edition shows specially: a
@@ -506,7 +536,12 @@ fn strip_cross_reference_markup(text: &str) -> String {
 /// rejected by value mismatch against the expected sense count), returns
 /// the parsed number and the index just past it.
 fn digit_run(chars: &[char], pos: usize) -> Option<(u32, usize)> {
-    if pos > 0 && chars.get(pos - 1).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+    if pos > 0
+        && chars
+            .get(pos - 1)
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+    {
         return None;
     }
     if !chars.get(pos).map(|c| c.is_ascii_digit()).unwrap_or(false) {
@@ -516,7 +551,12 @@ fn digit_run(chars: &[char], pos: usize) -> Option<(u32, usize)> {
     while chars.get(end).map(|c| c.is_ascii_digit()).unwrap_or(false) {
         end += 1;
     }
-    chars[pos..end].iter().collect::<String>().parse().ok().map(|n| (n, end))
+    chars[pos..end]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .ok()
+        .map(|n| (n, end))
 }
 
 /// A sense marker's text and its parts.
@@ -559,7 +599,11 @@ struct Marker {
 /// "自動-1" isn't mistaken for a bare "動-" partway through it.
 fn match_sense_marker(chars: &[char], pos: usize) -> Option<Marker> {
     let mut cursor = pos;
-    while chars.get(cursor).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+    while chars
+        .get(cursor)
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+    {
         cursor += 1;
     }
     let has_group = cursor > pos && chars.get(cursor) == Some(&'-');
@@ -570,7 +614,11 @@ fn match_sense_marker(chars: &[char], pos: usize) -> Option<Marker> {
         SENSE_MARKERS_2CHAR
             .iter()
             .find(|c| matches_at(chars, at, c))
-            .or_else(|| SENSE_MARKERS_1CHAR.iter().find(|c| matches_at(chars, at, c)))
+            .or_else(|| {
+                SENSE_MARKERS_1CHAR
+                    .iter()
+                    .find(|c| matches_at(chars, at, c))
+            })
     };
     let first = category_at(category_pos)?;
     // A sense can carry two parts of speech joined by "・" ("2-名・動").
@@ -594,7 +642,11 @@ fn match_sense_marker(chars: &[char], pos: usize) -> Option<Marker> {
     if chars.get(after) == Some(&'-') {
         let digits_start = after + 1;
         let mut digits_end = digits_start;
-        while chars.get(digits_end).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        while chars
+            .get(digits_end)
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+        {
             digits_end += 1;
         }
         if digits_end > digits_start {
