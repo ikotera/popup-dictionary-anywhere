@@ -309,6 +309,20 @@ fn case_variant(s: &str) -> Option<String> {
     }
 }
 
+/// Whether `definition` is nothing but a bare person-/place-name stub -
+/// just the echoed headword line followed immediately by "人名" or "地名"
+/// (e.g. "Wille\n人名 ウィレ"), with no レベル/発音/... header and no other
+/// sense. Used to filter out the unconditional inflection guess below
+/// landing on an unrelated proper name that happens to share a guessed
+/// stem's spelling.
+fn is_bare_name_stub(definition: &str) -> bool {
+    let body = definition
+        .split_once('\n')
+        .map_or(definition, |(_, rest)| rest);
+    let body = body.trim_start();
+    body.starts_with("人名") || body.starts_with("地名")
+}
+
 const FREQ_LABEL: &str = "頻度";
 
 /// What follows "<word>の" when Eijiro notes that an entry is an inflected
@@ -579,14 +593,28 @@ pub fn lookup_all(dict: &DictEntry, phrase: &str) -> Vec<Entry> {
         }
         if n == 1 {
             if let Some(swapped) = case_variant(base[0]) {
-                if let Some((hw, def)) = try_candidate(dict, &swapped) {
+                // DCSGetTermRangeInString does its own longest-prefix trie
+                // match, so a case-swapped guess that isn't itself a real
+                // headword can still "succeed" by matching a *different*,
+                // longer-shared-prefix word instead of failing outright:
+                // querying "Willed" (the swap of "willed") resolves to
+                // "Wille" - an unrelated proper name that happens to share
+                // a longer prefix with "Willed" than "Will" does - not the
+                // "no match" you'd want for a query that was never meant to
+                // be a real word. Requiring the resolved headword to be the
+                // *same length* as the swapped candidate keeps genuine
+                // exact matches ("Japan" <-> "japan") while rejecting a
+                // shorter/longer prefix match like this one.
+                if let Some((hw, def)) = try_candidate(dict, &swapped)
+                    .filter(|(hw, _)| hw.chars().count() == swapped.chars().count())
+                {
                     if push_result(&mut results, hw, def) && results.len() >= MAX_RESULTS {
                         break 'outer;
                     }
                 }
             }
         }
-        // Also unconditionally, suffix-stripped inflection guesses - even
+        // Also unconditionally, a suffix-stripped inflection guess - even
         // when the exact form above already resolved. A regular inflection
         // DCS's own matching redirects to its base entry on its own often
         // enough that this rarely adds anything ("warned" already resolves
@@ -596,13 +624,36 @@ pub fn lookup_all(dict: &DictEntry, phrase: &str) -> Vec<Entry> {
         // "strong-willed") *as well as* the regular past tense of the verb
         // "will", and DCS has no reason to redirect a query that already
         // has a perfectly good match of its own. Limited to n == 1 for the
-        // same longest-prefix-shadowing reason as the case swap above.
+        // same longest-prefix-shadowing reason as the case swap above, and
+        // to only the *first* variant that resolves (not every one, the
+        // same restraint `hit.is_none()`'s own fallback above already
+        // applies) - trying every heuristic suffix variant here surfaces
+        // unrelated noise of its own: "willed"'s stem-strip guesses are
+        // ["will", "wille"] in that order, and "wille" happens to be a real
+        // (unrelated) proper-name headword in some dictionaries, which
+        // would otherwise show up as a spurious extra card every time
+        // "will" itself already resolved correctly.
         if n == 1 {
-            for variant in inflection_variants(base[0]) {
-                if let Some((hw, def)) = try_candidate(dict, &variant) {
-                    if push_result(&mut results, hw, def) && results.len() >= MAX_RESULTS {
-                        break 'outer;
-                    }
+            let lowercase_query = base[0].chars().next().is_some_and(|c| c.is_lowercase());
+            if let Some((hw, def)) = inflection_variants(base[0])
+                .into_iter()
+                .find_map(|variant| try_candidate(dict, &variant))
+                // Same coincidental-collision shape as "wille" above, just
+                // one where the guessed stem itself (not a later fallback
+                // variant) happens to spell out a real headword: "nothing"
+                // strips to "noth", which resolves cleanly (a full-length
+                // match, so the case-swap fix above doesn't catch it) but
+                // only because it happens to be an unrelated surname
+                // ("Noth"). A guess resolving to *nothing but* a bare 人名/
+                // 地名 stub is never what a suffix-stripped guess from an
+                // ordinary lowercase word was actually looking for, so it's
+                // dropped unless the word on screen was itself capitalized
+                // (a real proper-noun hover, where that stub could be
+                // exactly the right answer).
+                .filter(|(_, def)| !(lowercase_query && is_bare_name_stub(def)))
+            {
+                if push_result(&mut results, hw, def) && results.len() >= MAX_RESULTS {
+                    break 'outer;
                 }
             }
         }

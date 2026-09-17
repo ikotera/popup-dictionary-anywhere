@@ -73,15 +73,36 @@ fn sizes() -> (f64, f64, f64) {
 /// whose own markup uses a class vocabulary this module doesn't recognize,
 /// or a lookup where the markup fetch itself came back empty.
 pub fn to_badged_html(entries: &[crate::dcs::Entry]) -> String {
-    let parts: Vec<String> = entries
-        .iter()
-        .map(|(h, d, markup)| {
-            markup
-                .as_deref()
-                .and_then(|m| markup::render(h, m))
-                .unwrap_or_else(|| single_entry_html(h, d))
-        })
-        .collect();
+    // Deduped per rendered card, not per `dcs::Entry`: a single entry's
+    // markup can itself expand into more than one card (see
+    // `markup::render_groups`), and - more importantly - two *different*
+    // entries can each expand into a card that turns out to be the exact
+    // same one (see `render_groups`'s own doc comment for how "willed" and
+    // "will" both end up pulling in the same "will" verb card). Checking
+    // here, across every card from every entry, is what actually catches
+    // that; `dcs::lookup_all`'s own dedup only compares each entry's whole
+    // markup blob against another's, which two fetches with genuinely
+    // different sibling homographs can both slip past.
+    let mut seen = std::collections::HashSet::new();
+    let mut parts: Vec<String> = Vec::new();
+    for (h, d, markup) in entries {
+        match markup.as_deref().and_then(|m| markup::render_groups(h, m)) {
+            Some(groups) => {
+                for (key, html) in groups {
+                    if seen.insert(key) {
+                        parts.push(html);
+                    }
+                }
+            }
+            None => {
+                let mut key: Vec<char> = d.chars().collect();
+                key.sort_unstable();
+                if seen.insert(key.into_iter().collect::<String>()) {
+                    parts.push(single_entry_html(h, d));
+                }
+            }
+        }
+    }
     wrap(&parts.join("<hr style=\"border:none;border-top:1px solid #444;margin:10px 0;\">"))
 }
 
@@ -825,19 +846,68 @@ mod markup {
         examples: Vec<String>,
     }
 
+    /// All the markup content for one `d:title` - a query can resolve to a
+    /// document group spanning more than one distinct headword (see
+    /// [`render`]'s own doc comment), and each gets its own `Group`.
+    struct Group {
+        title: Option<String>,
+        fields: Vec<(String, String)>,
+        senses: Vec<Sense>,
+    }
+
     /// Renders one entry's markup, or `None` if it didn't parse into
     /// anything usable (caller falls back to the plain-text heuristic
-    /// parse - see [`to_badged_html`]).
+    /// parse - see [`to_badged_html`]). Used by `--test-markup-parse`
+    /// (`render_markup`), which wants one combined preview rather than
+    /// [`render_groups`]'s per-title breakdown.
     pub fn render(headword: &str, markup: &str) -> Option<String> {
-        let mut fields: Vec<(String, String)> = Vec::new();
-        let mut senses: Vec<Sense> = Vec::new();
-        // The dictionary's own canonical headword, read from the first
-        // document's `d:title` - not necessarily what was queried with:
-        // DCS's own inflection/case matching can resolve a query like
-        // "clicked" to the base entry "click" (`d:title="click"`), and
-        // `headword` (the caller's own resolved substring) then still
-        // says "clicked". Falls back to `headword` if no document has one.
-        let mut title: Option<String> = None;
+        let groups = build_groups(markup);
+        if groups.is_empty() {
+            return None;
+        }
+        let blocks: Vec<String> = groups.iter().map(|g| render_group(headword, g)).collect();
+        Some(blocks.join("<hr style=\"border:none;border-top:1px solid #444;margin:10px 0;\">"))
+    }
+
+    /// Same parse as [`render`], but returns each `d:title` group
+    /// separately as `(dedup key, html)` instead of joining them into one
+    /// block. [`to_badged_html`] needs this granularity: two *different*
+    /// top-level queries (e.g. "willed" and, separately, the "will" its
+    /// own unconditional inflection guess also tries) can each pull in a
+    /// document group that includes the same "will" verb entry, but paired
+    /// with different sibling documents each time (one alongside the
+    /// "willed" adjective, the other alongside the "Will" proper-noun
+    /// entry) - so the two fetches' raw markup strings never match closely
+    /// enough for a whole-string dedup to catch it, even though the
+    /// "will"-titled *content* is byte-for-byte identical both times and
+    /// showing it twice would be a plainly redundant duplicate card. The
+    /// key is a sorted-character signature of the rendered group (title +
+    /// fields + senses), same rationale as `dcs::lookup_all`'s own
+    /// dedup - order-independent so it also still catches the coarser
+    /// court/Court-style reordering within a single group.
+    pub fn render_groups(headword: &str, markup: &str) -> Option<Vec<(String, String)>> {
+        let groups = build_groups(markup);
+        if groups.is_empty() {
+            return None;
+        }
+        Some(
+            groups
+                .iter()
+                .map(|g| {
+                    let html = render_group(headword, g);
+                    let mut key: Vec<char> = html.chars().collect();
+                    key.sort_unstable();
+                    (key.into_iter().collect::<String>(), html)
+                })
+                .collect(),
+        )
+    }
+
+    /// Parses `markup` into its per-`d:title` [`Group`]s - see
+    /// [`render_groups`]'s doc comment for why a query's documents are
+    /// grouped by title rather than always flattened into one.
+    fn build_groups(markup: &str) -> Vec<Group> {
+        let mut groups: Vec<Group> = Vec::new();
         for doc in split_documents(markup) {
             // The markup carries a DOCTYPE (XHTML 1.1); roxmltree refuses
             // any DTD by default (entity-expansion hardening), so it has
@@ -852,21 +922,42 @@ mod markup {
             let Some(entry) = tree.descendants().find(|n| n.has_tag_name("entry")) else {
                 continue;
             };
-            if title.is_none() {
-                title = entry
-                    .attributes()
-                    .find(|a| a.name() == "title")
-                    .map(|a| a.value().to_string());
+            // The dictionary's own canonical headword for *this* document,
+            // read from its `d:title` - not necessarily what was queried
+            // with: DCS's own inflection/case matching can resolve a query
+            // like "clicked" to the base entry "click" (`d:title="click"`).
+            // A single query can also resolve to a *group* of documents
+            // that don't all share a headword at all - e.g. "willed" pulls
+            // in both the adjective entry "willed" itself and the verb
+            // entry "will" it's an inflection of, each its own document
+            // with its own title - so documents are grouped by title
+            // (consecutive documents sharing one reuse the same group,
+            // mirroring how a single word's own noun/verb senses, like
+            // "house", already come back as same-titled documents) rather
+            // than all flattened under whichever title happened to come
+            // first, which used to show "will"'s entire verb definition
+            // mixed into a card headed "willed".
+            let title = entry
+                .attributes()
+                .find(|a| a.name() == "title")
+                .map(|a| a.value().to_string());
+            if !matches!(groups.last(), Some(g) if g.title == title) {
+                groups.push(Group {
+                    title: title.clone(),
+                    fields: Vec::new(),
+                    senses: Vec::new(),
+                });
             }
+            let group = groups.last_mut().unwrap();
             for div in entry
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name() == "div")
             {
                 match div.attribute("class").unwrap_or("") {
-                    "b2" => fields.extend(meta_fields(div)),
+                    "b2" => group.fields.extend(meta_fields(div)),
                     "b1" => {
                         let (tag, html) = render_div(div, false);
-                        senses.push(Sense {
+                        group.senses.push(Sense {
                             tag,
                             html,
                             examples: Vec::new(),
@@ -874,7 +965,7 @@ mod markup {
                     }
                     "ex" => {
                         let (_, html) = render_div(div, true);
-                        if let Some(last) = senses.last_mut() {
+                        if let Some(last) = group.senses.last_mut() {
                             last.examples.push(html);
                         }
                     }
@@ -884,12 +975,17 @@ mod markup {
                 }
             }
         }
-        if senses.is_empty() {
-            return None;
-        }
+        groups.retain(|g| !g.senses.is_empty());
+        groups
+    }
 
+    /// Renders one title group's own headword line, inflection line, and
+    /// senses - the body [`render`] used to build once per whole markup
+    /// string, now built once per [`Group`].
+    fn render_group(headword: &str, group: &Group) -> String {
         let field = |label: &str| -> Option<String> {
-            fields
+            group
+                .fields
                 .iter()
                 .find(|(l, _)| l == label)
                 .map(|(_, v)| {
@@ -901,7 +997,7 @@ mod markup {
         let (_body_size, medium_size, head_size) = sizes();
         let mut line1_parts = vec![format!(
             "<span style=\"font-size:{head_size}px;font-weight:600;color:{PINK};\">{}</span>",
-            escape(title.as_deref().unwrap_or(headword))
+            escape(group.title.as_deref().unwrap_or(headword))
         )];
         for label in ["発音", "分節"] {
             if let Some(v) = field(label) {
@@ -928,9 +1024,9 @@ mod markup {
         }
         html.push_str(&format!(
             "<div style=\"margin-top:8px;\">{}</div>",
-            render_senses(&senses)
+            render_senses(&group.senses)
         ));
-        Some(html)
+        html
     }
 
     /// Splits a possibly-multi-document markup string - an entry with very
