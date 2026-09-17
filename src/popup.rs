@@ -10,8 +10,9 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAttributedStringAppKitDocumentFormats, NSBackingStoreType, NSBezierPath, NSColor, NSFont,
-    NSFontAttributeName, NSImage, NSImageView, NSPasteboard, NSPasteboardWriting, NSScreen,
-    NSTextField, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSFontAttributeName, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageView,
+    NSPasteboard, NSPasteboardWriting, NSScreen, NSTextField, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 // Deprecated in favour of ScreenCaptureKit, but still the simplest way to
@@ -38,6 +39,9 @@ const DEBUG_MARGIN: f64 = 24.0;
 
 pub struct Popup {
     window: Retained<NSWindow>,
+    /// Liquid Glass backdrop (macOS 26+'s `NSGlassEffectView`) filling the
+    /// window behind the label/image, resized to match on every `show()`.
+    glass: Retained<NSGlassEffectView>,
     label: Retained<NSTextField>,
     image_view: Retained<NSImageView>,
     mtm: MainThreadMarker,
@@ -73,12 +77,23 @@ impl Popup {
             window.setOpaque(false);
             window.setHasShadow(true);
             window.setIgnoresMouseEvents(true);
-            window.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.09, 0.92)));
+            // The window itself is transparent; the glass backdrop below
+            // supplies the actual panel background.
+            window.setBackgroundColor(Some(&NSColor::clearColor()));
             window.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::Stationary
                     | NSWindowCollectionBehavior::IgnoresCycle,
             );
+
+            let glass = NSGlassEffectView::new(mtm);
+            glass.setStyle(NSGlassEffectViewStyle::Regular);
+            glass.setCornerRadius(16.0);
+            // A dark tint keeps the pale pink/green/gray text readable
+            // over arbitrary desktop content behind the glass, rather than
+            // relying on whatever's back there being dark enough on its
+            // own - the same role the old solid background color played.
+            glass.setTintColor(Some(&NSColor::colorWithWhite_alpha(0.05, 0.6)));
 
             let label = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
             label.setEditable(false);
@@ -91,12 +106,15 @@ impl Popup {
             let image_view = NSImageView::imageViewWithImage(&NSImage::new(), mtm);
 
             if let Some(content_view) = window.contentView() {
+                // Glass first, so it sits behind the label/image in z-order.
+                content_view.addSubview(&glass);
                 content_view.addSubview(&label);
                 content_view.addSubview(&image_view);
             }
 
             let popup = Self {
                 window,
+                glass,
                 label,
                 image_view,
                 mtm,
@@ -221,8 +239,19 @@ impl Popup {
                 height: win_h,
             },
         };
+        self.resize_glass(win_w, win_h);
         self.window.setFrame_display(frame, true);
         self.window.orderFrontRegardless();
+    }
+
+    /// Resizes the glass backdrop to fill the window's new content size -
+    /// called right before every `setFrame_display`, since the window's
+    /// own auto-resizing doesn't extend to manually-added subviews.
+    fn resize_glass(&self, width: f64, height: f64) {
+        self.glass.setFrame(CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width, height },
+        });
     }
 
     /// Shows the popup pinned to the bottom-right with text only and no
@@ -245,6 +274,7 @@ impl Popup {
             },
         });
         let bounds = main_screen_frame(self.mtm);
+        self.resize_glass(win_w, win_h);
         self.window.setFrame_display(
             CGRect {
                 origin: CGPoint {

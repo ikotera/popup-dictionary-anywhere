@@ -51,7 +51,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$VERSION</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleDevelopmentRegion</key><string>ja</string>
-    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <!-- 26.0 (not the previous 13.0): the popup and settings panel's
+         Liquid Glass backdrop uses NSGlassEffectView, introduced in
+         macOS 26. -->
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <!-- Menu-bar only: no Dock icon, no menu bar of its own. -->
     <key>LSUIElement</key><true/>

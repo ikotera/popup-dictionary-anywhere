@@ -225,7 +225,12 @@ Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
    so indentation is done with `&nbsp;`.
 6. Shows the definition in a small borderless, non-activating floating
    window up-and-left of the cursor, and hides it when Command is released.
-   In `--debug` the captured strip is shown under the definition too, with
+   The window itself is transparent; an `NSGlassEffectView` filling it
+   behind the text supplies the actual Liquid Glass panel background
+   (rounded corners, refraction of whatever's behind it on screen, tinted
+   dark so the pale pink/green/gray text stays readable regardless), the
+   same as the settings panel's own background. In `--debug` the captured
+   strip is shown under the definition too, with
    the region OCR/lookup used boxed in red; normal mode shows the
    definition only. The window is sized from the label's own
    `NSCell.cellSize(forBounds:)` - i.e. asking whatever actually draws the
@@ -376,8 +381,20 @@ signs the result into `dist/`.
 
 ## Known limitations
 
+- Needs macOS 26 (`LSMinimumSystemVersion`) - the popup and settings
+  panel's Liquid Glass background (`NSGlassEffectView`, in both
+  `src/popup.rs` and `src/menubar.rs`) doesn't exist before that.
 - The app is ad-hoc signed, not notarized, so macOS may need "Open anyway"
   in System Settings > Privacy & Security on first launch.
+- Screen Recording has, per a user report, quietly stopped producing any
+  capture after the app ran a long while - permission still showing as
+  granted, nothing else obviously wrong. A known-flaky pattern for the
+  deprecated `CGWindowListCreateImage` this project uses (see the next
+  point); `src/worker.rs` tracks a consecutive-failure streak (shown in
+  the debug popup's "キャプチャ" row) and re-requests the permission every
+  20th failure in a row as a best-effort nudge, but this hasn't been
+  confirmed to actually recover it - the failure couldn't be reproduced on
+  demand to verify against.
 - Uses the deprecated `CGWindowListCreateImage` rather than
   ScreenCaptureKit, for a simple synchronous one-shot capture, and the
   deprecated `NSImage.lockFocus`/`unlockFocus` pair to draw the debug

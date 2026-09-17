@@ -11,9 +11,10 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSBezierPath, NSButton, NSColor, NSControl, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSFont, NSFontManager, NSImage, NSMenu, NSMenuItem,
-    NSPopUpButton, NSPopover, NSPopoverBehavior, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSTextField, NSView, NSViewController,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontManager, NSGlassEffectView,
+    NSGlassEffectViewStyle, NSImage, NSMenu, NSMenuItem, NSPopUpButton, NSPopover,
+    NSPopoverBehavior, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextField, NSView,
+    NSViewController,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSRectEdge, NSString};
@@ -396,6 +397,18 @@ impl MenuBarController {
                 size: CGSize { width, height },
             },
         );
+
+        // Liquid Glass backdrop, filling the panel behind every control
+        // added below (added first, so it stays at the back in z-order).
+        let glass = NSGlassEffectView::initWithFrame(
+            NSGlassEffectView::alloc(mtm),
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize { width, height },
+            },
+        );
+        glass.setStyle(NSGlassEffectViewStyle::Regular);
+        view.addSubview(&glass);
 
         // Laid out from the top down.
         let mut y = height - 46.0;
