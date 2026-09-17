@@ -437,18 +437,36 @@ pub fn lookup_all(dict: &DictEntry, phrase: &str) -> Vec<Entry> {
         return Vec::new();
     }
     let mut results: Vec<Entry> = Vec::new();
-    // Dedup by the *definition text*, not the headword string: DCS itself
-    // matches case-insensitively, so querying "Tried" resolves to the exact
-    // same dictionary entry as "tried" and would otherwise get added again
-    // under a different-cased headword despite being a pure duplicate.
+    // Dedup by the *definition text*, not the headword string - but by a
+    // sorted-character signature of it, not the exact string: DCS matches
+    // case-insensitively, so querying "Tried" resolves to the exact same
+    // dictionary entry as "tried", but a headword with several homographs
+    // (e.g. "court" the common noun/verb vs "Court" the surname) comes
+    // back as those homographs' *plain text simply concatenated in a
+    // different order* depending on the query's own case - same content,
+    // same length, different arrangement - so an exact-string dedup key
+    // doesn't catch it and both "court" and "Court" would otherwise show
+    // up stacked with identical content. A permutation of the same text
+    // sorts to the same key; two genuinely distinct entries that happen to
+    // share a lowercase form (the country "Japan" vs. the lacquer finish
+    // "japan") have different content, not just a different arrangement of
+    // the same content, so they still sort to different keys and both get
+    // shown, which is the point of trying the case swap at all.
     let mut seen_definitions = std::collections::HashSet::new();
     let mut push_result = |results: &mut Vec<Entry>, hw: String, def: String| -> bool {
-        if seen_definitions.insert(def.clone()) {
-            // Would also fetch structured markup for rendering here, but
-            // `lookup_markup` is currently disabled - see its own doc
-            // comment - so this always comes back `None` and every entry
-            // renders through the plain-text fallback path instead.
-            let markup = lookup_markup(dict, &hw);
+        // Fetched *before* the dedup check, and used as the key when
+        // present: DCSCopyDefinitionMarkup and DCSCopyTextDefinition don't
+        // agree on how much a case-variant query narrows a multi-homograph
+        // headword down to - querying "Court" (the case swap tried for
+        // "court") gets back only the short proper-noun stub from
+        // DCSCopyTextDefinition, but the *full* combined markup (all
+        // homographs, "court" the common noun/verb included) from
+        // DCSCopyDefinitionMarkup regardless - so comparing the plain text
+        // alone would miss the duplicate this produces.
+        let markup = lookup_markup(dict, &hw);
+        let mut key: Vec<char> = markup.as_deref().unwrap_or(&def).chars().collect();
+        key.sort_unstable();
+        if seen_definitions.insert(key) {
             results.push((hw, def, markup));
             true
         } else {

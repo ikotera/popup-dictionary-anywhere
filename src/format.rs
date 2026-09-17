@@ -831,6 +831,13 @@ mod markup {
     pub fn render(headword: &str, markup: &str) -> Option<String> {
         let mut fields: Vec<(String, String)> = Vec::new();
         let mut senses: Vec<Sense> = Vec::new();
+        // The dictionary's own canonical headword, read from the first
+        // document's `d:title` - not necessarily what was queried with:
+        // DCS's own inflection/case matching can resolve a query like
+        // "clicked" to the base entry "click" (`d:title="click"`), and
+        // `headword` (the caller's own resolved substring) then still
+        // says "clicked". Falls back to `headword` if no document has one.
+        let mut title: Option<String> = None;
         for doc in split_documents(markup) {
             // The markup carries a DOCTYPE (XHTML 1.1); roxmltree refuses
             // any DTD by default (entity-expansion hardening), so it has
@@ -845,6 +852,12 @@ mod markup {
             let Some(entry) = tree.descendants().find(|n| n.has_tag_name("entry")) else {
                 continue;
             };
+            if title.is_none() {
+                title = entry
+                    .attributes()
+                    .find(|a| a.name() == "title")
+                    .map(|a| a.value().to_string());
+            }
             for div in entry
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name() == "div")
@@ -888,7 +901,7 @@ mod markup {
         let (_body_size, medium_size, head_size) = sizes();
         let mut line1_parts = vec![format!(
             "<span style=\"font-size:{head_size}px;font-weight:600;color:{PINK};\">{}</span>",
-            escape(headword)
+            escape(title.as_deref().unwrap_or(headword))
         )];
         for label in ["発音", "分節"] {
             if let Some(v) = field(label) {
