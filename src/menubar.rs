@@ -18,7 +18,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSRectEdge, NSString};
 
-use crate::config::{self, Config, Trigger};
+use crate::config::{self, CaptureKey, Config, ModifierCombo, Trigger};
 use crate::dcs::DictionaryServices;
 
 /// The menu-bar icon, drawn white so macOS can tint it for the current
@@ -43,12 +43,14 @@ mod tag {
     pub const OPEN_ACCESSIBILITY: isize = 7;
     pub const OPEN_SCREEN_RECORDING: isize = 8;
     pub const OPEN_INPUT_MONITORING: isize = 9;
+    pub const CAPTURE_KEY: isize = 10;
 }
 
 /// The settings controls, kept so they can be re-read from the saved
 /// settings whenever the panel opens (a cancelled edit leaves them stale).
 struct Controls {
     trigger: Retained<NSPopUpButton>,
+    capture_key: Retained<NSPopUpButton>,
     dictionary: Retained<NSPopUpButton>,
     font: Retained<NSPopUpButton>,
     font_size: Retained<NSPopUpButton>,
@@ -302,6 +304,10 @@ impl MenuBarController {
             Trigger::ALL.iter().position(|t| *t == config.trigger),
         );
         select(
+            &controls.capture_key,
+            CaptureKey::ALL.iter().position(|t| *t == config.capture_key),
+        );
+        select(
             &controls.dictionary,
             self.ivars()
                 .dictionaries
@@ -380,7 +386,7 @@ impl MenuBarController {
         *self.ivars().draft.borrow_mut() = config.clone();
         let width = 380.0;
         let row_height = 30.0;
-        let rows = 9.0;
+        let rows = 10.0;
         let height = rows * row_height + 86.0;
 
         let view = NSView::initWithFrame(
@@ -442,6 +448,23 @@ impl MenuBarController {
             .unwrap_or(0);
         let trigger_popup = self.popup(trigger_frame, &triggers, selected, tag::TRIGGER);
         row("起動キー", &trigger_popup, y);
+        y -= row_height;
+
+        let capture_frame = CGRect {
+            origin: CGPoint { x: field_x, y },
+            size: CGSize {
+                width: field_w,
+                height: 25.0,
+            },
+        };
+        let capture_keys: Vec<String> =
+            CaptureKey::ALL.iter().map(|k| k.label().to_string()).collect();
+        let selected = CaptureKey::ALL
+            .iter()
+            .position(|k| *k == config.capture_key)
+            .unwrap_or(0);
+        let capture_popup = self.popup(capture_frame, &capture_keys, selected, tag::CAPTURE_KEY);
+        row("キャプチャキー", &capture_popup, y);
         y -= row_height;
 
         let dictionaries = installed_dictionaries();
@@ -538,6 +561,7 @@ impl MenuBarController {
 
         *self.ivars().controls.borrow_mut() = Some(Controls {
             trigger: trigger_popup,
+            capture_key: capture_popup,
             dictionary: dict_popup,
             font: font_popup,
             font_size: size_popup,
@@ -672,6 +696,11 @@ impl MenuBarController {
                 draft.trigger = *Trigger::ALL
                     .get(index() as usize)
                     .unwrap_or(&Trigger::Command);
+            }
+            tag::CAPTURE_KEY => {
+                draft.capture_key = *CaptureKey::ALL
+                    .get(index() as usize)
+                    .unwrap_or(&CaptureKey::OptionControl);
             }
             tag::DICTIONARY => {
                 if let Some(name) = self.ivars().dictionaries.borrow().get(index() as usize) {

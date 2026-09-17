@@ -29,6 +29,7 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 
+use crate::config::ModifierCombo;
 use crate::dcs::DictionaryServices;
 use crate::popup::Popup;
 use crate::worker::{Content, Frame, Worker};
@@ -52,6 +53,11 @@ struct AppState {
     /// key press or click while holding it means the user is typing a
     /// shortcut, not tapping the trigger.
     tap_pending: Cell<bool>,
+    /// Same tracking as `trigger_held`/`tap_pending`, for the capture key -
+    /// tapped to copy the popup's current content to the clipboard.
+    capture_key_held: Cell<bool>,
+    capture_tap_pending: Cell<bool>,
+    captures: Cell<u64>,
     /// Counters and timestamps the debug popup reports. The event ones are
     /// what tell a dead event tap (nothing arrives at all) apart from a
     /// trigger that is seen but never completes a tap.
@@ -84,6 +90,9 @@ impl AppState {
             epoch: Cell::new(0),
             trigger_held: Cell::new(false),
             tap_pending: Cell::new(false),
+            capture_key_held: Cell::new(false),
+            capture_tap_pending: Cell::new(false),
+            captures: Cell::new(0),
             flags_events: Cell::new(0),
             mouse_events: Cell::new(0),
             last_event_at: Cell::new(None),
@@ -125,6 +134,13 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: *mut std::ffi::c_void, enable: bool);
 }
 
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    /// The only feedback the capture key gets: there's no toast that
+    /// wouldn't itself end up in the screenshot it's confirming.
+    fn NSBeep();
+}
+
 /// Called by the settings panel after the settings are saved.
 pub fn settings_changed() {
     if let Some(app) = APP.with(|a| a.borrow().clone()) {
@@ -153,17 +169,13 @@ const FRAME_TIMEOUT: Duration = Duration::from_millis(1200);
 /// Left/right Command, Shift, Control and Option keycodes.
 const MODIFIER_KEYCODES: [i64; 8] = [54, 55, 56, 60, 59, 62, 58, 61];
 
-/// Whether `flags` is exactly the configured trigger combination.
-fn trigger_held(flags: CGEventFlags) -> bool {
-    let cmd = flags.contains(CGEventFlags::CGEventFlagCommand);
-    let shift = flags.contains(CGEventFlags::CGEventFlagShift);
-    let ctrl = flags.contains(CGEventFlags::CGEventFlagControl);
-    let alt = flags.contains(CGEventFlags::CGEventFlagAlternate);
-    match config::get().trigger {
-        config::Trigger::Command => cmd && !shift && !ctrl && !alt,
-        config::Trigger::CommandShift => cmd && shift && !ctrl && !alt,
-        config::Trigger::CommandControl => cmd && ctrl && !shift && !alt,
-    }
+/// Whether `flags` is exactly `combo` - no other modifier held alongside it.
+fn combo_held(combo: impl config::ModifierCombo, flags: CGEventFlags) -> bool {
+    let (cmd, shift, ctrl, alt) = combo.modifiers();
+    cmd == flags.contains(CGEventFlags::CGEventFlagCommand)
+        && shift == flags.contains(CGEventFlags::CGEventFlagShift)
+        && ctrl == flags.contains(CGEventFlags::CGEventFlagControl)
+        && alt == flags.contains(CGEventFlags::CGEventFlagAlternate)
 }
 
 impl AppState {
@@ -288,6 +300,17 @@ impl AppState {
                 false,
             ),
             (
+                "キャプチャキー",
+                format!(
+                    "{}／押下中 {}／タップ判定中 {}／実行回数 {}",
+                    config.capture_key.label(),
+                    yes_no(self.capture_key_held.get()),
+                    yes_no(self.capture_tap_pending.get()),
+                    self.captures.get(),
+                ),
+                false,
+            ),
+            (
                 "イベントタップ",
                 format!(
                     "{}／修飾キー {} 件、マウス {} 件、最終受信 {}／OSによる無効化 {} 回",
@@ -371,7 +394,7 @@ impl AppState {
     fn flags_changed(&self, flags: CGEventFlags, x: f64, y: f64) {
         self.flags_events.set(self.flags_events.get() + 1);
         self.last_event_at.set(Some(Instant::now()));
-        let held = trigger_held(flags);
+        let held = combo_held(config::get().trigger, flags);
         if held && !self.trigger_held.get() {
             self.trigger_held.set(true);
             self.tap_pending.set(true);
@@ -381,11 +404,40 @@ impl AppState {
                 self.toggle(x, y);
             }
         }
+
+        let capture_held = combo_held(config::get().capture_key, flags);
+        if capture_held && !self.capture_key_held.get() {
+            self.capture_key_held.set(true);
+            self.capture_tap_pending.set(true);
+        } else if !capture_held && self.capture_key_held.get() {
+            self.capture_key_held.set(false);
+            if self.capture_tap_pending.replace(false) {
+                self.capture();
+            }
+        }
     }
 
-    /// Any key or click while the trigger is down means it wasn't a tap.
+    /// Any key or click while the trigger or capture key is down means it
+    /// wasn't a tap.
     fn other_input(&self) {
         self.tap_pending.set(false);
+        self.capture_tap_pending.set(false);
+    }
+
+    /// Copies the popup's current content to the clipboard, for reporting
+    /// bugs - a screenshot of exactly what it showed, cursor box and all in
+    /// debug mode, without a separate screen-capture tool. A no-op (with an
+    /// error beep) when there's nothing on screen to capture.
+    fn capture(&self) {
+        if !self.popup.is_visible() {
+            unsafe { NSBeep() };
+            return;
+        }
+        self.popup.copy_to_clipboard();
+        self.captures.set(self.captures.get() + 1);
+        // The popup itself can't show a "copied" toast without the copy
+        // ending up in it, so a beep is the only in-band confirmation.
+        unsafe { NSBeep() };
     }
 
     /// Switches the event tap back on after macOS disabled it.

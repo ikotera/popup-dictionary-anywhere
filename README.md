@@ -51,6 +51,13 @@ Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
   don't toggle anything, because a key press while the trigger is held
   cancels it. Other trigger choices are ⌘⇧ Command+Shift and ⌃⌘
   Command+Control.
+- **Tap the capture key** (⌥⌃ Option+Control by default) while the popup is
+  showing to copy exactly what it displays to the clipboard, for reporting
+  formatting bugs - a screenshot without a separate screen-capture tool.
+  Taps the same way the trigger does; a beep confirms it (or signals
+  there's nothing on screen to capture). Other choices are ⇧⌥ Shift+Option
+  and ⇧⌃ Shift+Control - all Command-free, so a capture tap can never be
+  mistaken for a trigger tap.
 - **The menu-bar icon** is ringed (a circle around the book) whenever the
   popup is on, so it's clear the pipeline is running.
 - **Settings** drop down from the menu-bar icon on a left click, the way the

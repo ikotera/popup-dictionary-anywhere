@@ -327,6 +327,11 @@ impl Popup {
         self.window.orderOut(None);
     }
 
+    /// Whether the popup currently has anything on screen to capture.
+    pub fn is_visible(&self) -> bool {
+        self.window.isVisible()
+    }
+
     /// Captures the popup window's own on-screen content (even if it's
     /// occluded by other windows) and copies it to the general pasteboard,
     /// for reporting OCR bugs.
