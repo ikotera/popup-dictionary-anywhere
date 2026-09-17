@@ -30,7 +30,10 @@ const HEADER_LABELS: &[&str] = &["レベル", "発音", "＠", "変化", "分節
 const SENSE_MARKERS_2CHAR: &[&str] = &[
     "自動", "他動", "代名", "接続", "間投", "助動", "接頭", "接尾", "人名", "地名",
 ];
-const SENSE_MARKERS_1CHAR: &[&str] = &["名", "形", "動", "副", "前", "冠", "略"];
+// "定" and "不" are 定冠詞/不定冠詞 - "the" and "a"/"an" each get their own
+// part-of-speech category in Eijiro-style dictionaries, distinct from
+// "冠" (articles in general).
+const SENSE_MARKERS_1CHAR: &[&str] = &["名", "形", "動", "副", "前", "冠", "定", "不", "略"];
 const FREQ_LABEL: &str = "頻度";
 
 /// Headword and the definition text proper.
