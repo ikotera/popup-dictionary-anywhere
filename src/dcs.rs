@@ -23,6 +23,10 @@ struct DcsFns {
         unsafe extern "C" fn(CFTypeRefRaw, CFTypeRefRaw, CFIndex, CFIndex) -> CFTypeRefRaw,
 }
 
+// DCSCopyDefinitionMarkup is intentionally not resolved/called here - see
+// lookup_markup's doc comment for the (extensively investigated, still
+// unexplained) crash that ruled it out.
+
 static DCS_FNS: OnceLock<DcsFns> = OnceLock::new();
 
 fn dcs() -> &'static DcsFns {
@@ -157,6 +161,58 @@ fn try_candidate(dict: &DictEntry, candidate: &str) -> Option<(String, String)> 
     let end = (start + length as usize).min(utf16.len());
     let headword = String::from_utf16_lossy(&utf16[start.min(end)..end]);
     Some((headword, text))
+}
+
+/// Structured (X)HTML for `headword` via `DCSCopyDefinitionMarkup` - the
+/// same call Dictionary.app itself uses to render its own entry view.
+/// `headword` should be an exact term this dictionary already resolved
+/// (in practice, the `headword` [`lookup_all`] found), so
+/// `DCSGetTermRangeInString`'s trie match is unambiguous rather than
+/// shortening it the way a raw OCR phrase might.
+///
+/// Calling the real `DCSCopyDefinitionMarkup` directly from this process
+/// segfaults reliably - reproduced from this project's full binary and
+/// from a from-scratch minimal Rust program with no dependency but `libc`
+/// (no objc2, no CoreFoundation wrapper crate, no other framework linked),
+/// using the same dlsym'd function pointer and arguments a C program using
+/// the identical calling convention does *not* crash on, nor does the
+/// reference Python implementation at
+/// `~/Github/parse_dictionaries/dict_services_lookup.py`. So this instead
+/// shells out to `packaging/dcs_markup_helper.c`'s compiled output - that
+/// same working C logic, run as its own process - which sidesteps
+/// whatever the Rust-specific interaction is. A `None` result (helper
+/// binary missing, dictionary/word not found, or the odd crash the helper
+/// itself still occasionally needs its own documented workaround for)
+/// just means the caller falls back to the plain-text heuristic path.
+pub fn lookup_markup(dict: &DictEntry, headword: &str) -> Option<String> {
+    let helper = markup_helper_path()?;
+    let output = std::process::Command::new(helper)
+        .arg(&dict.short_name)
+        .arg(headword)
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Where the compiled `dcs_markup_helper.c` lives. Prefers the copy
+/// `packaging/build_app.sh` places next to the app's own executable
+/// (`Contents/MacOS/`) - the right one for the installed, portable .app
+/// bundle - and falls back to the copy `build.rs` compiles into `OUT_DIR`
+/// for a plain `cargo build`/`cargo run` without packaging.
+fn markup_helper_path() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("dcs-markup-helper");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let baked = std::path::PathBuf::from(env!("DCS_MARKUP_HELPER_PATH"));
+    baked.is_file().then_some(baked)
 }
 
 /// Common English inflections DCS's own trie matching doesn't always
@@ -366,7 +422,13 @@ const MAX_RESULTS: usize = 6;
 /// of" still finds a "warn of" phrasal-verb entry) and of the *last* word
 /// (so a trailing plural/verb form like "catalysts" still finds
 /// "catalyst"), since inflected forms don't always resolve on their own.
-pub fn lookup_all(dict: &DictEntry, phrase: &str) -> Vec<(String, String)> {
+/// `(headword, plain-text definition, structured markup if available)` for
+/// one resolved entry. The plain text still drives this module's own
+/// candidate search (cross-reference and base-form detection read it), but
+/// rendering should prefer the markup - see `format::to_badged_html`.
+pub type Entry = (String, String, Option<String>);
+
+pub fn lookup_all(dict: &DictEntry, phrase: &str) -> Vec<Entry> {
     // Every extra word is another round of DCS calls on the way down, and
     // idiom headwords don't run anywhere near a full line's length.
     const MAX_PHRASE_WORDS: usize = 8;
@@ -374,15 +436,20 @@ pub fn lookup_all(dict: &DictEntry, phrase: &str) -> Vec<(String, String)> {
     if words.is_empty() {
         return Vec::new();
     }
-    let mut results: Vec<(String, String)> = Vec::new();
+    let mut results: Vec<Entry> = Vec::new();
     // Dedup by the *definition text*, not the headword string: DCS itself
     // matches case-insensitively, so querying "Tried" resolves to the exact
     // same dictionary entry as "tried" and would otherwise get added again
     // under a different-cased headword despite being a pure duplicate.
     let mut seen_definitions = std::collections::HashSet::new();
-    let mut push_result = |results: &mut Vec<(String, String)>, hw: String, def: String| -> bool {
+    let mut push_result = |results: &mut Vec<Entry>, hw: String, def: String| -> bool {
         if seen_definitions.insert(def.clone()) {
-            results.push((hw, def));
+            // Would also fetch structured markup for rendering here, but
+            // `lookup_markup` is currently disabled - see its own doc
+            // comment - so this always comes back `None` and every entry
+            // renders through the plain-text fallback path instead.
+            let markup = lookup_markup(dict, &hw);
+            results.push((hw, def, markup));
             true
         } else {
             false

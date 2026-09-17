@@ -1,5 +1,5 @@
-//! Turns a DCSCopyTextDefinition plain-text definition into HTML for
-//! display via `NSAttributedString(html:)`:
+//! Turns a dictionary definition into HTML for display via
+//! `NSAttributedString(html:)`:
 //!
 //! - line 1: headword (large, pink) | pronunciation | 分節/syllable break
 //! - line 2: 変化/inflection forms
@@ -12,15 +12,25 @@
 //!   numbered beneath it, each example sentence on its own line, 補 notes
 //!   as ◆, and field tags in 《》 ("コ" -> "《コ》")
 //!
-//! `DCSCopyDefinitionMarkup` (the API that would give real structured XHTML
-//! for this) turned out to need a `DCSCopyRecordsForSearchString` "record"
-//! rather than a plain string+range, and segfaulted under every signature
-//! tried - undocumented and apparently unstable across macOS versions, so
-//! this instead re-derives structure from the plain text, which is
-//! reliable. Eijiro-style dictionaries concatenate senses with no
-//! separator at all (`...市場市名-2...`), so markers are found by literal
-//! pattern matching through the running text, not by splitting on a
-//! delimiter.
+//! Two independent renderers produce that same look:
+//!
+//! - [`markup`] parses `DCSCopyDefinitionMarkup`'s structured (X)HTML,
+//!   reading real per-sense tags (`<span class="m4">`) - the primary path,
+//!   used whenever `dcs::lookup_all` managed to fetch markup for an entry.
+//! - everything below (`single_entry_html`, `body_html`, `parse_senses`,
+//!   `match_sense_marker`, ...) instead re-derives the same structure from
+//!   `DCSCopyTextDefinition`'s flattened plain text, by pattern-matching a
+//!   closed whitelist of known category strings - the fallback for
+//!   whatever the markup path can't handle (a markup fetch that came back
+//!   empty, or a dictionary whose markup uses a class vocabulary this
+//!   module doesn't recognize). This is also why the whitelist is worth
+//!   keeping current: `scan_unknown_markers`/`--scan-markers` sweep a word
+//!   list for a category it doesn't know about, the same way "定"/"不"/
+//!   "連結"/"映画" were found and fixed before the markup path existed.
+//!   Eijiro-style dictionaries concatenate senses with no separator at all
+//!   (`...市場市名-2...`), so in this fallback path markers are found by
+//!   literal pattern matching through the running text, not by splitting
+//!   on a delimiter.
 
 /// Labels bounding header field values, in the fixed order Eijiro-style
 /// dictionaries emit them. `複`/`動`/etc. right after `変化` are *not*
@@ -53,14 +63,24 @@ fn sizes() -> (f64, f64, f64) {
     (base, base + 1.0, base + 7.0)
 }
 
-/// Renders one or more `(headword, definition)` entries - as returned by
-/// `dcs::lookup_all` - stacked with a divider between them, the way Mouse
-/// Dictionary shows every phrase/word that resolved for a hover rather
-/// than just the longest match.
-pub fn to_badged_html(entries: &[(String, String)]) -> String {
+/// Renders one or more entries - as returned by `dcs::lookup_all` - stacked
+/// with a divider between them, the way Mouse Dictionary shows every
+/// phrase/word that resolved for a hover rather than just the longest
+/// match. Each entry renders from its structured markup when one was
+/// fetched and actually parses into at least one sense (`markup::render`);
+/// otherwise it falls back to the plain-text heuristic parse below, which
+/// stays here as a safety net for whatever markup can't handle - a dictionary
+/// whose own markup uses a class vocabulary this module doesn't recognize,
+/// or a lookup where the markup fetch itself came back empty.
+pub fn to_badged_html(entries: &[crate::dcs::Entry]) -> String {
     let parts: Vec<String> = entries
         .iter()
-        .map(|(h, d)| single_entry_html(h, d))
+        .map(|(h, d, markup)| {
+            markup
+                .as_deref()
+                .and_then(|m| markup::render(h, m))
+                .unwrap_or_else(|| single_entry_html(h, d))
+        })
         .collect();
     wrap(&parts.join("<hr style=\"border:none;border-top:1px solid #444;margin:10px 0;\">"))
 }
@@ -748,5 +768,327 @@ fn escape_char(c: char) -> String {
         '>' => "&gt;".to_string(),
         '\n' => "<br>".to_string(),
         _ => c.to_string(),
+    }
+}
+
+/// Parses `DCSCopyDefinitionMarkup`'s structured (X)HTML and renders it to
+/// the same badged HTML [`single_entry_html`] produces from plain text -
+/// but reading real per-sense boundaries and part-of-speech tags from the
+/// dictionary's own tags (`<div class="b1">`, `<span class="m4">`, ...)
+/// instead of pattern-matching a closed whitelist of known category
+/// strings against a flattened run-on string. A category this module has
+/// never heard of ("連結", "映画", ...) just reads correctly, the same as
+/// any other, because its tag is read directly rather than guessed at.
+///
+/// Class vocabulary (confirmed against the installed Eijiro/Reijiro/
+/// Waeijiro dictionaries - see the knowledge-base note
+/// `DictionaryServices経由の辞書検索` and the reference implementation at
+/// `~/Github/parse_dictionaries/eijiro_markup_format.py`, which is where
+/// this mapping comes from):
+///
+/// - `div.b2` - one meta-info line (level/pronunciation/inflections/...),
+///   its fields each labeled by a `span.m3` immediately before the value.
+/// - `div.b1` - one sense; `span.m4` inside it holds its tag ("名-1",
+///   "1-他動-2", "連結", ...).
+/// - `div.ex` - an example sentence, attached to the `div.b1` right before
+///   it.
+/// - `div.b3` - frequency-ranking stats; dropped, matching the plain-text
+///   path's own `頻度` handling.
+/// - `span.m1` - a plain inline field/domain label ("気象", "建築", ...) -
+///   rendered in 《》, the same as the plain-text path's guessed field tag.
+/// - `span.m2` - "補" introduces a supplementary note (rendered as "◆",
+///   the same as the plain-text path); any other value is plain inline
+///   text (e.g. "複" marking a variant form inside a 変化 field).
+/// - `span.m3` - inside a `div.b1`/`div.ex`, an inline annotation label
+///   ("同", "語源", "参考", "用法", ...), rendered as 【label】.
+/// - a plain `<a>` (Eijiro's `<→word>` cross-reference) - its own text
+///   just flows into the surrounding run; the literal "<→"/">" around it
+///   survive as ordinary text from their text-node siblings, so
+///   [`strip_cross_reference_markup`] still strips them exactly as it does
+///   in the plain-text path.
+/// For `--test-markup-parse`: exercises the markup parser/renderer
+/// directly on an already-fetched markup string, without going through
+/// `dcs::lookup_markup` at all - see that function's own doc comment for
+/// why calling it is currently disabled.
+pub fn render_markup(headword: &str, markup: &str) -> Option<String> {
+    self::markup::render(headword, markup)
+}
+
+mod markup {
+    use super::*;
+
+    /// One resolved sense: its raw tag text (for grouping/numbering) and
+    /// already-styled HTML for its own definition and each example.
+    struct Sense {
+        tag: Option<String>,
+        html: String,
+        examples: Vec<String>,
+    }
+
+    /// Renders one entry's markup, or `None` if it didn't parse into
+    /// anything usable (caller falls back to the plain-text heuristic
+    /// parse - see [`to_badged_html`]).
+    pub fn render(headword: &str, markup: &str) -> Option<String> {
+        let mut fields: Vec<(String, String)> = Vec::new();
+        let mut senses: Vec<Sense> = Vec::new();
+        for doc in split_documents(markup) {
+            // The markup carries a DOCTYPE (XHTML 1.1); roxmltree refuses
+            // any DTD by default (entity-expansion hardening), so it has
+            // to be allowed explicitly here.
+            let options = roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..Default::default()
+            };
+            let Ok(tree) = roxmltree::Document::parse_with_options(doc, options) else {
+                continue;
+            };
+            let Some(entry) = tree.descendants().find(|n| n.has_tag_name("entry")) else {
+                continue;
+            };
+            for div in entry
+                .children()
+                .filter(|n| n.is_element() && n.tag_name().name() == "div")
+            {
+                match div.attribute("class").unwrap_or("") {
+                    "b2" => fields.extend(meta_fields(div)),
+                    "b1" => {
+                        let (tag, html) = render_div(div, false);
+                        senses.push(Sense {
+                            tag,
+                            html,
+                            examples: Vec::new(),
+                        });
+                    }
+                    "ex" => {
+                        let (_, html) = render_div(div, true);
+                        if let Some(last) = senses.last_mut() {
+                            last.examples.push(html);
+                        }
+                    }
+                    // "b3" (frequency stats) and anything else: dropped,
+                    // matching the plain-text path's own 頻度 handling.
+                    _ => {}
+                }
+            }
+        }
+        if senses.is_empty() {
+            return None;
+        }
+
+        let field = |label: &str| -> Option<String> {
+            fields
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, v)| {
+                    v.trim_matches(|c: char| c == '、' || c == '！' || c.is_whitespace())
+                        .to_string()
+                })
+                .filter(|v| !v.is_empty())
+        };
+        let (_body_size, medium_size, head_size) = sizes();
+        let mut line1_parts = vec![format!(
+            "<span style=\"font-size:{head_size}px;font-weight:600;color:{PINK};\">{}</span>",
+            escape(headword)
+        )];
+        for label in ["発音", "分節"] {
+            if let Some(v) = field(label) {
+                line1_parts.push(format!(
+                    "<span style=\"font-size:{medium_size}px;color:{GRAY};\">{}</span>",
+                    escape(&v)
+                ));
+            }
+        }
+        let line1 = format!(
+            "<div>{}</div>",
+            line1_parts.join(&format!(" <span style=\"color:{GRAY};\">|</span> "))
+        );
+        let line2 = field("変化").map(|v| {
+            format!(
+                "<div style=\"font-size:{medium_size}px;color:{GRAY};margin-top:2px;\">{}</div>",
+                escape(&v)
+            )
+        });
+
+        let mut html = line1;
+        if let Some(l2) = line2 {
+            html.push_str(&l2);
+        }
+        html.push_str(&format!(
+            "<div style=\"margin-top:8px;\">{}</div>",
+            render_senses(&senses)
+        ));
+        Some(html)
+    }
+
+    /// Splits a possibly-multi-document markup string - an entry with very
+    /// distinct homographs ("house" the noun vs. the verb) comes back as
+    /// more than one `<?xml version...?>` document concatenated - into its
+    /// individual documents.
+    fn split_documents(markup: &str) -> Vec<&str> {
+        let starts: Vec<usize> = markup.match_indices("<?xml version").map(|(i, _)| i).collect();
+        if starts.is_empty() {
+            return vec![markup];
+        }
+        starts
+            .iter()
+            .enumerate()
+            .map(|(i, &start)| {
+                let end = starts.get(i + 1).copied().unwrap_or(markup.len());
+                &markup[start..end]
+            })
+            .collect()
+    }
+
+    /// Reads a `div.b2` meta-info line into `(label, value)` pairs, one per
+    /// `span.m3` inside it and the plain text running up to the next one -
+    /// replacing the old fixed-order `HEADER_LABELS` scan: whatever labels
+    /// this particular entry actually has are read directly, in whatever
+    /// order they actually appear.
+    fn meta_fields(div: roxmltree::Node) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut label: Option<String> = None;
+        let mut value = String::new();
+        let flush = |label: &mut Option<String>, value: &mut String, out: &mut Vec<(String, String)>| {
+            if let Some(l) = label.take() {
+                out.push((l, std::mem::take(value)));
+            } else {
+                value.clear();
+            }
+        };
+        for node in div.descendants().filter(|n| n.is_text() || is_m3(n)) {
+            if is_m3(&node) {
+                flush(&mut label, &mut value, &mut out);
+                label = Some(all_text(node));
+            } else {
+                value.push_str(node.text().unwrap_or(""));
+            }
+        }
+        flush(&mut label, &mut value, &mut out);
+        out
+    }
+
+    fn is_m3(node: &roxmltree::Node) -> bool {
+        node.is_element() && node.attribute("class") == Some("m3")
+    }
+
+    /// Renders one `div.b1`/`div.ex` node: walks its children in document
+    /// order, pulling out the tag (`span.m4`, not rendered inline) and the
+    /// inline annotations (`span.m1`/`span.m2`/`span.m3`), and running
+    /// everything else - plain text and any other element's own text
+    /// (chiefly a `<a>` cross-reference) - through the same
+    /// [`strip_cross_reference_markup`] + [`colorize`] pass the plain-text
+    /// path uses for bracket-graying and `＝`/`補` handling. `force_gray`
+    /// renders the whole thing gray, for an example sentence.
+    fn render_div(div: roxmltree::Node, force_gray: bool) -> (Option<String>, String) {
+        let mut tag = None;
+        let mut html = String::new();
+        let mut run = String::new();
+        let flush = |run: &mut String, html: &mut String| {
+            // Trim only at the very start of the div's rendered text (the
+            // space that always separates a `span.m4` tag from what
+            // follows it, e.g. "副-1<space>かえって..." - not meaningful
+            // content) - a boundary in the *middle*, like the space
+            // before/after an m1/m2/m3 span, is real inter-word spacing
+            // and stays as-is.
+            let text = if html.is_empty() { run.trim_start() } else { run.as_str() };
+            if !text.is_empty() {
+                let text = strip_cross_reference_markup(text);
+                html.push_str(&colorize(&text, force_gray));
+            }
+            run.clear();
+        };
+        for child in div.children() {
+            if child.is_text() {
+                run.push_str(child.text().unwrap_or(""));
+                continue;
+            }
+            if !child.is_element() {
+                continue;
+            }
+            match child.attribute("class").unwrap_or("") {
+                "m4" => tag = Some(all_text(child)),
+                "m1" => {
+                    flush(&mut run, &mut html);
+                    html.push_str(&span(GRAY, &escape(&format!("《{}》", all_text(child)))));
+                }
+                "m3" => {
+                    flush(&mut run, &mut html);
+                    html.push_str(&span(GRAY, &escape(&format!("【{}】", all_text(child)))));
+                }
+                "m2" => {
+                    let text = all_text(child);
+                    if text == "補" {
+                        flush(&mut run, &mut html);
+                        html.push_str(&span(GRAY, "◆"));
+                    } else {
+                        run.push_str(&text);
+                    }
+                }
+                // Anything else (chiefly a bare `<a>` cross-reference):
+                // its own text joins the surrounding run as ordinary text.
+                _ => run.push_str(&all_text(child)),
+            }
+        }
+        let trimmed = run.trim_end();
+        run.truncate(trimmed.len());
+        flush(&mut run, &mut html);
+        (tag, html)
+    }
+
+    /// All of a node's descendant text, concatenated in document order.
+    fn all_text(node: roxmltree::Node) -> String {
+        node.descendants()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .collect()
+    }
+
+    /// A sense's tag split into its heading key (everything but the
+    /// trailing `-<digits>`, with any internal `-` dropped so a
+    /// group-prefixed tag like "1-他動-2" reads as the same "1他動"
+    /// heading the plain-text path already shows) and its number.
+    fn split_tag(tag: &str) -> (String, Option<String>) {
+        if let Some(dash) = tag.rfind('-') {
+            let (head, num) = (&tag[..dash], &tag[dash + 1..]);
+            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                return (head.replace('-', ""), Some(num.to_string()));
+            }
+        }
+        (tag.replace('-', ""), None)
+    }
+
+    /// Lays out the resolved senses exactly like the plain-text path's own
+    /// `body_html`: a heading per distinct part-of-speech, its senses
+    /// numbered beneath it, each example on its own indented line.
+    fn render_senses(senses: &[Sense]) -> String {
+        let (_, heading_size, _) = sizes();
+        let mut out = String::new();
+        let mut heading: Option<String> = None;
+        for sense in senses {
+            let (heading_key, number) = match &sense.tag {
+                Some(tag) => {
+                    let (key, number) = split_tag(tag);
+                    (Some(key), number)
+                }
+                None => (None, None),
+            };
+            if heading_key.is_some() && heading_key != heading {
+                out.push_str(&format!(
+                    "<div style=\"color:{SENSE_GREEN};font-size:{heading_size}px;\
+                     font-weight:600;margin-top:6px;\">{}</div>",
+                    escape(heading_key.as_deref().unwrap_or_default())
+                ));
+                heading = heading_key;
+            }
+            let number_html = match &number {
+                Some(n) => format!("<span style=\"color:{SENSE_GREEN};\">{n}.</span> "),
+                None => String::new(),
+            };
+            out.push_str(&format!("<div>&nbsp;&nbsp;{number_html}{}</div>", sense.html));
+            for example in &sense.examples {
+                out.push_str(&format!("<div>&nbsp;&nbsp;&nbsp;&nbsp;{example}</div>"));
+            }
+        }
+        out
     }
 }

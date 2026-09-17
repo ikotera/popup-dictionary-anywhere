@@ -138,13 +138,40 @@ Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
    can't ("went" -> "go") and picks the right stem where a guess wouldn't
    ("hosing" -> "hose", not the abbreviation entry "hos"). It sees the rest
    of the phrase as context, which is how it tells apart cases like "saw".
-   (`DCSCopyDefinitionMarkup`, the API that would give real structured
-   XHTML instead of plain text, needs a `DCSCopyRecordsForSearchString`
-   "record" rather than a string+range and segfaulted under every
-   signature tried - undocumented private API, apparently unstable across
-   macOS versions - so structure is instead re-derived client-side, see
-   `src/format.rs`.)
-5. Re-derives the plain-text definition's structure (`src/format.rs`) -
+   For each entry `lookup_all` keeps, it also fetches
+   `DCSCopyDefinitionMarkup` - structured (X)HTML with real per-sense tags
+   (`<div class="b1">`, `<span class="m4">`) instead of
+   `DCSCopyTextDefinition`'s flattened plain text - the same call
+   Dictionary.app itself uses to render an entry. That call segfaults
+   reliably from this project's own process (reproduced even in a
+   from-scratch Rust program with no dependency but `libc`, though neither
+   a plain C program nor the reference Python implementation at
+   `~/Github/parse_dictionaries/dict_services_lookup.py` crash on it), so
+   it's run instead in a small separate helper process compiled from
+   `packaging/dcs_markup_helper.c` (`dcs::lookup_markup`) - the same
+   working C logic, just no longer sharing this process's address space.
+   That helper also needs one further, empirically-found workaround of its
+   own (an `fprintf` call placed just before `DCSCopyDefinitionMarkup`,
+   compiled unoptimized) - see the comments in that file and in
+   `dcs::lookup_markup` for what was ruled out along the way. A markup
+   fetch that fails (helper missing, dictionary/word not found) just means
+   that entry renders through the plain-text path below instead.
+5. Turns each entry into HTML (`src/format.rs`). The primary path parses
+   the fetched markup directly (`format::markup`): each `<div class="b1">`
+   is one sense, its `<span class="m4">` the exact tag Dictionary.app
+   itself assigns it ("名-1", "1-他動-2", "連結", ...), `<div class="ex">`
+   an example attached to the sense before it, and `<div class="b2">`'s
+   `<span class="m3">` labels give the レベル/発音/変化/分節 header
+   fields directly - no guessing where one field ends and the next begins.
+   Falling back for whatever the markup path can't handle - no markup
+   fetched, or an entry whose `<div class="b1">` divs it doesn't find -
+   the rest of `src/format.rs` instead re-derives the same structure from
+   `DCSCopyTextDefinition`'s flattened plain text, by pattern-matching a
+   closed whitelist of known category strings (`SENSE_MARKERS_1CHAR`/
+   `_2CHAR`) through the run-on text; `--scan-markers` sweeps a word list
+   for a category shape the whitelist doesn't explain, which is how it
+   stays current as new ones turn up (found this way so far: 定, 不, 連結,
+   映画). Both paths produce the same look either way:
    always discarding DCSCopyTextDefinition's own leading echoed-headword
    line unconditionally rather than matching it against the headword we
    queried with, since DCS's own native inflection/case matching can
@@ -201,6 +228,10 @@ Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
    doesn't stall.
 
 ## Running from source
+
+Needs the Xcode Command Line Tools (`xcode-select --install` if `clang`
+isn't already on `PATH`): `build.rs` compiles
+`packaging/dcs_markup_helper.c` with it as part of every `cargo build`.
 
 ```bash
 cargo build --release
@@ -290,6 +321,11 @@ there are a few one-shot debug modes that skip the key hook entirely:
 # mis-parses ordinary text with the same shape by coincidence, e.g. a
 # melting point of "-272.2℃" reads as "融点-27" (融点 = "melting point").
 ./target/release/mouse-dict-ocr --scan-markers WORDLIST_FILE [dict-name]
+
+# Exercises format::markup's parser/renderer directly on an already-saved
+# DCSCopyDefinitionMarkup result (e.g. from packaging/dcs_markup_helper.c
+# run by hand), without calling DCSCopyDefinitionMarkup at all.
+./target/release/mouse-dict-ocr --test-markup-parse WORD MARKUP_FILE
 ```
 
 `--test-format` passes its `WORD` straight to the lookup, bypassing the
@@ -313,9 +349,12 @@ and `--copy` to also exercise the clipboard capture path.
 `packaging/build_app.sh` builds the binary, draws the icons
 (`packaging/icon.swift` - one drawing used for both the app icon and the
 white menu-bar glyph, which is also compiled into the binary as
-`assets/menubar@2x.png`), writes `Info.plist` (with `LSUIElement` so there's
-no Dock icon, and a `ja.lproj/InfoPlist.strings` carrying the Japanese app
-name), and ad-hoc signs the result into `dist/`.
+`assets/menubar@2x.png`), compiles `packaging/dcs_markup_helper.c`
+straight into `Contents/MacOS/` alongside the app's own executable (see
+"How it works" step 4 for why it exists as a separate helper), writes
+`Info.plist` (with `LSUIElement` so there's no Dock icon, and a
+`ja.lproj/InfoPlist.strings` carrying the Japanese app name), and ad-hoc
+signs the result into `dist/`.
 
 ## Known limitations
 

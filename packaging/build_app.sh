@@ -31,6 +31,12 @@ swift packaging/icon.swift 36 assets/menubar@2x.png --template >/dev/null
 echo "==> assembling the bundle"
 cp target/release/mouse-dict-ocr "$APP/Contents/MacOS/$APP_NAME"
 
+# The DCSCopyDefinitionMarkup helper (see dcs.rs::lookup_markup and this
+# file's own comment); -O0 is required, not incidental - see
+# dcs_markup_helper.c's file comment for why.
+clang -O0 -framework CoreFoundation packaging/dcs_markup_helper.c \
+    -o "$APP/Contents/MacOS/dcs-markup-helper"
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

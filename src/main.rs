@@ -574,9 +574,10 @@ fn run_test_point(x: f64, y: f64, dict_name_arg: Option<String>) {
                     if entries.is_empty() {
                         println!("no dictionary entry found for {:?}", hit.phrase);
                     }
-                    for (headword, definition) in &entries {
+                    for (headword, definition, markup) in &entries {
                         println!("matched headword: {headword:?}");
                         println!("definition:\n{definition}\n");
+                        println!("markup: {}", if markup.is_some() { "yes" } else { "no" });
                     }
                 }
                 None => println!("dictionary {dict_name:?} not found"),
@@ -652,7 +653,7 @@ fn main() {
         let mut hits: std::collections::BTreeMap<String, String> = Default::default();
         for word in words.lines().map(str::trim).filter(|w| !w.is_empty()) {
             scanned += 1;
-            for (headword, definition) in dcs::lookup_all(dict, word) {
+            for (headword, definition, _markup) in dcs::lookup_all(dict, word) {
                 for candidate in format::scan_unknown_markers(&definition) {
                     hits.entry(candidate).or_insert_with(|| headword.clone());
                 }
@@ -667,9 +668,38 @@ fn main() {
         }
         return;
     }
+    if mode == Some("--test-markup-parse") {
+        // --test-markup-parse WORD MARKUP_FILE: exercises the markup
+        // parser/renderer (format::render_markup) on an already-saved
+        // DCSCopyDefinitionMarkup result, without calling
+        // DCSCopyDefinitionMarkup itself - see dcs::lookup_markup's own
+        // doc comment for why that call is currently disabled.
+        let usage = "usage: --test-markup-parse WORD MARKUP_FILE";
+        let word = args.get(2).expect(usage);
+        let path = args.get(3).expect(usage);
+        let markup = std::fs::read_to_string(path).expect("read markup file");
+        match format::render_markup(word, &markup) {
+            Some(html) => {
+                let wrapped = format!(
+                    "<html><head><meta charset=\"utf-8\"></head><body><div>{html}</div></body></html>"
+                );
+                let app = NSApplication::sharedApplication(mtm);
+                app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+                match popup::html_to_attributed_string(&wrapped) {
+                    Some(attr) => println!("round-tripped plain text:\n{}", attr.string()),
+                    None => println!("NSAttributedString(html:) returned nil"),
+                }
+            }
+            None => println!("render_markup returned None (no senses found)"),
+        }
+        return;
+    }
     if mode == Some("--test-format") {
         // --test-format WORD [dict]: print the raw definition(s), the HTML
         // built from them, and the text that HTML renders back to.
+        // NSApplication::sharedApplication must run before anything calls
+        // DCSCopyDefinitionMarkup, or it segfaults - see dcs::lookup_markup.
+        NSApplication::sharedApplication(mtm);
         let word = args.get(2).expect("usage: --test-format WORD [dict]");
         let dict_services = DictionaryServices::load();
         let dict_name = args
@@ -685,8 +715,12 @@ fn main() {
             println!("no entry for {word:?}");
             return;
         }
-        for (headword, definition) in &entries {
+        for (headword, definition, markup) in &entries {
             println!("raw definition for {headword:?}:\n{definition}\n");
+            match markup {
+                Some(m) => println!("markup fetched ({} bytes)\n", m.len()),
+                None => println!("markup: none (falls back to the plain-text parse)\n"),
+            }
         }
         let html = format::to_badged_html(&entries);
         println!("badged html:\n{html}\n");
