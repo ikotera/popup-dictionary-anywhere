@@ -5,12 +5,12 @@
 //! and a finished frame overwrites any frame the main thread hasn't picked
 //! up yet, so a slow step never builds a backlog of stale positions.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use objc2_core_foundation::{CFRetained, CGRect};
-use objc2_core_graphics::CGImage;
+use objc2_core_graphics::{CGImage, CGRequestScreenCaptureAccess};
 
 use crate::dcs::{self, DictionaryServices};
 use crate::{capture, format, ocr};
@@ -59,6 +59,15 @@ struct Shared {
     /// compiled for the Neural Engine by a system daemon - and until then
     /// no frame can come out, so the app needs to be able to say so.
     ready: AtomicBool,
+    /// How many capture attempts in a row have come back empty - the
+    /// deprecated `CGWindowListCreateImage` (see `capture.rs`) has been
+    /// observed to start returning `nil` for every call after the app's
+    /// been running a long while, with Screen Recording still showing as
+    /// granted and nothing else obviously wrong; there's no per-capture
+    /// error to explain why. Exposed for the debug popup so a report of
+    /// this can at least say how long it took and whether the recovery
+    /// attempt below ever runs.
+    capture_failures: AtomicU64,
 }
 
 pub struct Worker {
@@ -80,6 +89,7 @@ impl Worker {
             wake: Condvar::new(),
             frame: Mutex::new(None),
             ready: AtomicBool::new(false),
+            capture_failures: AtomicU64::new(0),
         });
         let thread_shared = shared.clone();
         std::thread::Builder::new()
@@ -111,12 +121,18 @@ impl Worker {
         }
     }
 
-    /// Drops any pending position (the popup was switched off).
     /// Whether warm-up has finished and frames can be produced.
     pub fn ready(&self) -> bool {
         self.shared.ready.load(Ordering::Relaxed)
     }
 
+    /// How many capture attempts in a row have come back empty - see
+    /// `Shared::capture_failures`.
+    pub fn capture_failures(&self) -> u64 {
+        self.shared.capture_failures.load(Ordering::Relaxed)
+    }
+
+    /// Drops any pending position (the popup was switched off).
     pub fn cancel(&self) {
         self.shared.job.lock().unwrap().pos = None;
         self.shared.frame.lock().unwrap().take();
@@ -198,21 +214,38 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
             });
             // If they have changed, that fresh capture of the old rect still
             // has enough context around the cursor to OCR directly.
-            let (image, rect, recognized) = match reusable {
+            let captured = match reusable {
                 Some((rect, old_image, recognized)) => {
-                    let now = capture::capture_rect(rect)?;
-                    if capture::same_pixels(&now, &old_image) {
-                        (old_image, rect, recognized)
-                    } else {
-                        let recognized = ocr::recognize(&now)?;
-                        (now, rect, recognized)
-                    }
+                    capture::capture_rect(rect).map(|now| (now, rect, Some((old_image, recognized))))
                 }
-                None => {
-                    let (image, rect) =
-                        capture::capture_region(x, y, size.left_margin, size.width, size.height)?;
-                    let recognized = ocr::recognize(&image)?;
-                    (image, rect, recognized)
+                None => capture::capture_region(x, y, size.left_margin, size.width, size.height)
+                    .map(|(image, rect)| (image, rect, None)),
+            };
+            let Some((now, rect, prior)) = captured else {
+                // The deprecated CGWindowListCreateImage returning nil here
+                // with no error to explain why is the failure mode
+                // Screen-Recording-still-granted, capture-just-stops-
+                // producing-anything reports keep coming back as (see
+                // Shared::capture_failures's own doc comment). Nothing
+                // documented recovers it; re-requesting the permission -
+                // even though it's already granted - is the one thing that
+                // seemed to matter in ad hoc testing, so it's retried every
+                // time the streak crosses a new multiple of 20 rather than
+                // only once, in case the first attempt doesn't take either.
+                let failures = shared.capture_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if failures % 20 == 0 {
+                    CGRequestScreenCaptureAccess();
+                }
+                return None;
+            };
+            shared.capture_failures.store(0, Ordering::Relaxed);
+            let (image, rect, recognized) = match prior {
+                Some((old_image, recognized)) if capture::same_pixels(&now, &old_image) => {
+                    (old_image, rect, recognized)
+                }
+                _ => {
+                    let recognized = ocr::recognize(&now)?;
+                    (now, rect, recognized)
                 }
             };
             // Vision's normalized, bottom-left-origin convention; the capture

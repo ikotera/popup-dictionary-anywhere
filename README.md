@@ -116,11 +116,25 @@ Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
    to" still finds a "try to" phrasal-verb entry - and on the last word -
    so a trailing "catalysts" still finds "catalyst" - since Eijiro-style
    dictionaries don't always destem inflected forms on their own the way
-   Apple's own dictionaries do. A single-word candidate is also tried with
-   its case swapped, so hovering the capitalized proper noun "Japan" also
-   turns up the distinct lowercase common-noun entry "japan" (a lacquer
-   finish), and vice versa - some dictionaries have genuinely separate
-   entries that differ only by case. And when a resolved entry is just a
+   Apple's own dictionaries do. A single word also tries its inflection
+   guesses *unconditionally*, even when the word already resolved on its
+   own: DCS's own matching redirects a regular inflection to its base
+   entry often enough that this rarely turns up anything new ("warned"
+   already resolves straight to "warn", so trying "warn" again here just
+   re-finds the same entry and gets deduplicated away) - but not always, a
+   word can be a real headword in its own right *and* the regular
+   inflected form of a completely different one ("willed" is both its own
+   adjective entry, as in "strong-willed", and the past tense of the verb
+   "will", which has no reason to redirect a query that already has a
+   perfectly good match of its own). A single-word candidate is also tried
+   with its case swapped, so hovering the capitalized proper noun "Japan"
+   also turns up the lowercase common-noun sense "japan" (a lacquer
+   finish) - some dictionaries carry both under the same headword, in
+   which case DCSCopyDefinitionMarkup returns the same homograph documents
+   regardless of which case was queried and they render as one merged
+   entry; others are genuinely separate headwords that only happen to
+   share a lowercase spelling, which still surface as two. And when a
+   resolved entry is just a
    short "see also" stub pointing at a spelling variant (Eijiro renders
    this as e.g. "名 〈英〉＝<→honor>" for "honour"), that target is looked
    up too and its full definition shown instead of the empty stub.
@@ -326,6 +340,10 @@ there are a few one-shot debug modes that skip the key hook entirely:
 # DCSCopyDefinitionMarkup result (e.g. from packaging/dcs_markup_helper.c
 # run by hand), without calling DCSCopyDefinitionMarkup at all.
 ./target/release/mouse-dict-ocr --test-markup-parse WORD MARKUP_FILE
+
+# NaturalLanguage's lemma for WORD (src/lemma.rs), None when it's already
+# in its base form or NaturalLanguage has no opinion
+./target/release/mouse-dict-ocr --test-lemma WORD
 ```
 
 `--test-format` passes its `WORD` straight to the lookup, bypassing the

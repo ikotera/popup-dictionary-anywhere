@@ -364,6 +364,18 @@ impl AppState {
                 },
                 false,
             ),
+            {
+                let failures = self.worker.capture_failures();
+                (
+                    "キャプチャ",
+                    if failures == 0 {
+                        "正常".to_string()
+                    } else {
+                        format!("連続 {failures} 回失敗中")
+                    },
+                    failures > 0,
+                )
+            },
             (
                 "表示設定",
                 format!("{} {:.0} pt", config.font_family, config.font_size),
@@ -666,6 +678,11 @@ fn main() {
         for (hit, headword) in &hits {
             println!("  [{headword}] {hit}");
         }
+        return;
+    }
+    if mode == Some("--test-lemma") {
+        let word = args.get(2).expect("usage: --test-lemma WORD");
+        println!("lemma: {:?}", lemma::base_form(word));
         return;
     }
     if mode == Some("--test-markup-parse") {

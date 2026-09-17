@@ -996,7 +996,12 @@ mod markup {
         let mut tag = None;
         let mut html = String::new();
         let mut run = String::new();
-        let flush = |run: &mut String, html: &mut String| {
+        // "補" (◆) introduces a supplementary note that runs to the end of
+        // the sense - once seen, everything after it in this div is gray
+        // even outside of brackets, the same as the plain-text path's
+        // `colorize` does for its own "補 " detection (`rest_gray`).
+        let mut after_note = false;
+        let flush = |run: &mut String, html: &mut String, after_note: bool| {
             // Trim only at the very start of the div's rendered text (the
             // space that always separates a `span.m4` tag from what
             // follows it, e.g. "副-1<space>かえって..." - not meaningful
@@ -1006,7 +1011,7 @@ mod markup {
             let text = if html.is_empty() { run.trim_start() } else { run.as_str() };
             if !text.is_empty() {
                 let text = strip_cross_reference_markup(text);
-                html.push_str(&colorize(&text, force_gray));
+                html.push_str(&colorize(&text, force_gray || after_note));
             }
             run.clear();
         };
@@ -1021,18 +1026,19 @@ mod markup {
             match child.attribute("class").unwrap_or("") {
                 "m4" => tag = Some(all_text(child)),
                 "m1" => {
-                    flush(&mut run, &mut html);
+                    flush(&mut run, &mut html, after_note);
                     html.push_str(&span(GRAY, &escape(&format!("《{}》", all_text(child)))));
                 }
                 "m3" => {
-                    flush(&mut run, &mut html);
+                    flush(&mut run, &mut html, after_note);
                     html.push_str(&span(GRAY, &escape(&format!("【{}】", all_text(child)))));
                 }
                 "m2" => {
                     let text = all_text(child);
                     if text == "補" {
-                        flush(&mut run, &mut html);
+                        flush(&mut run, &mut html, after_note);
                         html.push_str(&span(GRAY, "◆"));
+                        after_note = true;
                     } else {
                         run.push_str(&text);
                     }
@@ -1044,7 +1050,7 @@ mod markup {
         }
         let trimmed = run.trim_end();
         run.truncate(trimmed.len());
-        flush(&mut run, &mut html);
+        flush(&mut run, &mut html, after_note);
         (tag, html)
     }
 

@@ -586,6 +586,26 @@ pub fn lookup_all(dict: &DictEntry, phrase: &str) -> Vec<Entry> {
                 }
             }
         }
+        // Also unconditionally, suffix-stripped inflection guesses - even
+        // when the exact form above already resolved. A regular inflection
+        // DCS's own matching redirects to its base entry on its own often
+        // enough that this rarely adds anything ("warned" already resolves
+        // straight to "warn", so trying "warn" again here just re-finds the
+        // same entry and dedups away) - but not always: "willed" is a real
+        // headword in its own right (the adjective "～の意志のある", as in
+        // "strong-willed") *as well as* the regular past tense of the verb
+        // "will", and DCS has no reason to redirect a query that already
+        // has a perfectly good match of its own. Limited to n == 1 for the
+        // same longest-prefix-shadowing reason as the case swap above.
+        if n == 1 {
+            for variant in inflection_variants(base[0]) {
+                if let Some((hw, def)) = try_candidate(dict, &variant) {
+                    if push_result(&mut results, hw, def) && results.len() >= MAX_RESULTS {
+                        break 'outer;
+                    }
+                }
+            }
+        }
     }
     results
 }
