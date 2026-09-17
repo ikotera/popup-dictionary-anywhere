@@ -628,6 +628,45 @@ fn main() {
         );
         return;
     }
+    if mode == Some("--scan-markers") {
+        // --scan-markers WORDLIST_FILE [dict]: development tool. Looks up
+        // every word in WORDLIST_FILE (one per line) and reports any
+        // "<1-2 Han chars>-<digits>" run format::match_sense_marker
+        // doesn't already recognize - a candidate for a part-of-speech
+        // category this module hasn't been taught about yet, the same
+        // shape of bug fixed for "定"/"不"/"連結". See
+        // format::scan_unknown_markers's own doc comment for why this
+        // stays a manual-review tool rather than an automatic fallback:
+        // ordinary text can coincidentally have the same shape (a
+        // negative-Celsius melting point reads as "融点-27").
+        let usage = "usage: --scan-markers WORDLIST_FILE [dict]";
+        let path = args.get(2).expect(usage);
+        let dict_name = args.get(3).cloned().unwrap_or_else(|| config::get().dictionary);
+        let dict_services = DictionaryServices::load();
+        let Some(dict) = dict_services.find(&dict_name) else {
+            println!("dictionary {dict_name:?} not found");
+            return;
+        };
+        let words = std::fs::read_to_string(path).expect("read wordlist");
+        let mut scanned = 0u32;
+        let mut hits: std::collections::BTreeMap<String, String> = Default::default();
+        for word in words.lines().map(str::trim).filter(|w| !w.is_empty()) {
+            scanned += 1;
+            for (headword, definition) in dcs::lookup_all(dict, word) {
+                for candidate in format::scan_unknown_markers(&definition) {
+                    hits.entry(candidate).or_insert_with(|| headword.clone());
+                }
+            }
+            if scanned % 500 == 0 {
+                eprintln!("...{scanned} words scanned, {} candidates so far", hits.len());
+            }
+        }
+        println!("scanned {scanned} words, {} unique candidates:", hits.len());
+        for (hit, headword) in &hits {
+            println!("  [{headword}] {hit}");
+        }
+        return;
+    }
     if mode == Some("--test-format") {
         // --test-format WORD [dict]: print the raw definition(s), the HTML
         // built from them, and the text that HTML renders back to.

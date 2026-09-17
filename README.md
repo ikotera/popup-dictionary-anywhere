@@ -281,6 +281,15 @@ there are a few one-shot debug modes that skip the key hook entirely:
 
 # Print the raw dictionary text and the badged HTML built from it
 ./target/release/mouse-dict-ocr --test-format WORD [dict-name]
+
+# Look up every word in WORDLIST_FILE (one per line) and report any
+# "<1-2 Han chars>-<digits>" run src/format.rs's marker parser doesn't
+# recognize - a candidate for a part-of-speech category (like "定"/"不"/
+# "連結"/"映画" were) it hasn't been told about yet. A whitelist is the
+# only safe way to do this: inferring a marker from shape alone
+# mis-parses ordinary text with the same shape by coincidence, e.g. a
+# melting point of "-272.2℃" reads as "融点-27" (融点 = "melting point").
+./target/release/mouse-dict-ocr --scan-markers WORDLIST_FILE [dict-name]
 ```
 
 `--test-format` passes its `WORD` straight to the lookup, bypassing the

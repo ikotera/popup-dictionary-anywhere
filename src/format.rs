@@ -29,6 +29,7 @@
 const HEADER_LABELS: &[&str] = &["レベル", "発音", "＠", "変化", "分節", "同音異義語"];
 const SENSE_MARKERS_2CHAR: &[&str] = &[
     "自動", "他動", "代名", "接続", "間投", "助動", "接頭", "接尾", "人名", "地名",
+    "連結", "映画",
 ];
 // "定" and "不" are 定冠詞/不定冠詞 - "the" and "a"/"an" each get their own
 // part-of-speech category in Eijiro-style dictionaries, distinct from
@@ -679,6 +680,55 @@ fn match_sense_marker(chars: &[char], pos: usize) -> Option<Marker> {
         return Some(marker(after, None));
     }
     None
+}
+
+/// Diagnostic for `--scan-markers` (see `main.rs`): finds `<1-2 Han
+/// chars>-<digits>` runs that [`match_sense_marker`] does *not* already
+/// recognize at that position - candidates for a part-of-speech category
+/// this module hasn't been told about yet, the same shape of bug fixed
+/// twice already ("定"/"不", then "連結"). This is a *development* tool,
+/// not a fallback used in real formatting: tested against a broad word
+/// sample, plenty of ordinary text also has this exact shape by
+/// coincidence and isn't a marker at all - e.g. a melting point of
+/// "-272.2℃" in a chemistry entry reads as "融点-27" (融点 = "melting
+/// point"), a real word immediately followed by a negative number, not a
+/// dictionary tag. Every candidate this turns up needs a human to look at
+/// the surrounding text and decide.
+pub fn scan_unknown_markers(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let is_han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+    let is_known = |s: &str| SENSE_MARKERS_1CHAR.contains(&s) || SENSE_MARKERS_2CHAR.contains(&s);
+    let mut found = Vec::new();
+    // Anchor on "-<digit>", the strong, nearly-unique signal a numbered
+    // marker always ends with, then look at the 1 or 2 Han characters
+    // immediately before it - the only two lengths a real category can
+    // be. Checking outward from the dash (rather than scanning forward
+    // and greedily grabbing the longest Han run, which is what an
+    // earlier version of this function did) avoids mistaking the last
+    // character of the *previous* sense's ordinary text for part of the
+    // marker: Eijiro concatenates senses with no separator at all, so a
+    // real marker can be directly preceded by a kanji that has nothing
+    // to do with it (e.g. "…宮殿" then "名-2" - the "殿" belongs to
+    // "宮殿", not to the marker).
+    for i in 0..chars.len() {
+        if !(chars[i] == '-' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit())) {
+            continue;
+        }
+        let one = (i >= 1 && is_han(chars[i - 1])).then(|| chars[i - 1..i].iter().collect::<String>());
+        let two = (i >= 2 && is_han(chars[i - 2]) && is_han(chars[i - 1]))
+            .then(|| chars[i - 2..i].iter().collect::<String>());
+        if one.as_deref().is_some_and(is_known) || two.as_deref().is_some_and(is_known) {
+            continue; // already explained by the whitelist
+        }
+        let Some(candidate) = two.or(one) else { continue };
+        let marker_start = i - candidate.chars().count();
+        let ctx_start = marker_start.saturating_sub(6);
+        let ctx_end = (i + 3).min(chars.len());
+        let before: String = chars[ctx_start..marker_start].iter().collect();
+        let after: String = chars[i..ctx_end].iter().collect();
+        found.push(format!("{before}【{candidate}】{after}"));
+    }
+    found
 }
 
 fn matches_at(chars: &[char], pos: usize, lit: &str) -> bool {
