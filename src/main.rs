@@ -376,6 +376,23 @@ impl AppState {
                     failures > 0,
                 )
             },
+            {
+                // If this ever climbs, "キャプチャ" above can look 正常
+                // even though nothing is being processed at all: a panic
+                // recovered here means the loop is back up for the *next*
+                // word, but it also means one specific word just broke
+                // something - see `worker::Shared::panics`'s own comment.
+                let (count, last) = self.worker.panics();
+                (
+                    "パニック回復",
+                    match (count, last) {
+                        (0, _) => "0回".to_string(),
+                        (n, Some(msg)) => format!("{n}回／直近: {msg}"),
+                        (n, None) => format!("{n}回"),
+                    },
+                    count > 0,
+                )
+            },
             (
                 "表示設定",
                 format!("{} {:.0} pt", config.font_family, config.font_size),

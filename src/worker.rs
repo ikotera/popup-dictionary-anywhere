@@ -68,6 +68,22 @@ struct Shared {
     /// this can at least say how long it took and whether the recovery
     /// attempt below ever runs.
     capture_failures: AtomicU64,
+    /// How many times this loop iteration has panicked - a word whose OCR,
+    /// dictionary lookup, or HTML rendering trips some not-yet-understood
+    /// edge case (the DCS-related native frameworks this project already
+    /// has a documented history of undocumented crashes with, or a bug of
+    /// this codebase's own) would otherwise silently end the whole thread:
+    /// Rust doesn't abort the process on an unwinding panic in a spawned
+    /// thread by default, it just ends that thread, and nothing was ever
+    /// rejoining or restarting it - so capture would stop forever with no
+    /// crash report and no obvious cause, indistinguishable from the
+    /// `capture_failures` case above except that the counter above stops
+    /// updating too (frozen at its last value) instead of climbing.
+    /// Wrapping each iteration in `catch_unwind` (see `run`'s loop body)
+    /// turns that into a recoverable, visible event instead.
+    panics: AtomicU64,
+    /// The most recent panic's message, if any - see `panics`.
+    last_panic: Mutex<Option<String>>,
 }
 
 pub struct Worker {
@@ -90,6 +106,8 @@ impl Worker {
             frame: Mutex::new(None),
             ready: AtomicBool::new(false),
             capture_failures: AtomicU64::new(0),
+            panics: AtomicU64::new(0),
+            last_panic: Mutex::new(None),
         });
         let thread_shared = shared.clone();
         std::thread::Builder::new()
@@ -130,6 +148,15 @@ impl Worker {
     /// `Shared::capture_failures`.
     pub fn capture_failures(&self) -> u64 {
         self.shared.capture_failures.load(Ordering::Relaxed)
+    }
+
+    /// How many times the loop has recovered from a panic, and the most
+    /// recent message - see `Shared::panics`.
+    pub fn panics(&self) -> (u64, Option<String>) {
+        (
+            self.shared.panics.load(Ordering::Relaxed),
+            self.shared.last_panic.lock().unwrap().clone(),
+        )
     }
 
     /// Drops any pending position (the popup was switched off).
@@ -204,7 +231,13 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
             last_lookup = None;
         }
 
-        let frame = objc2::rc::autoreleasepool(|_| {
+        // Catches a panic anywhere in this iteration (OCR, dictionary
+        // lookup, HTML rendering) instead of letting it silently end this
+        // thread - see `Shared::panics`'s own doc comment for why that
+        // failure mode is worth guarding against specifically here, not
+        // just relying on Rust's default per-thread unwind behavior.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        objc2::rc::autoreleasepool(|_| {
             // OCR is the slow step (~70 ms). While the cursor slides along
             // the line it last recognized, re-capture that same rect instead
             // (~20 ms): if the pixels haven't changed, the old recognition
@@ -284,7 +317,21 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
                 region,
                 content,
             })
-        });
+        })
+        }));
+        let frame = match outcome {
+            Ok(frame) => frame,
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "(no message)".to_string());
+                shared.panics.fetch_add(1, Ordering::Relaxed);
+                *shared.last_panic.lock().unwrap() = Some(message);
+                None
+            }
+        };
         let Some(frame) = frame else { continue };
 
         // Only schedule a main-thread hop when none is already pending; a
