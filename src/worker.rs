@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{CFRetained, CGRect};
 use objc2_core_graphics::{CGImage, CGRequestScreenCaptureAccess};
@@ -36,6 +36,54 @@ pub struct Frame {
     pub nx: f64,
     pub region: Option<CGRect>,
     pub content: Content,
+}
+
+/// Which step of the pipeline a worker thread is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Idle,
+    Capture,
+    Ocr,
+    Lookup,
+}
+
+impl Stage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Stage::Idle => "待機",
+            Stage::Capture => "キャプチャ",
+            Stage::Ocr => "文字認識",
+            Stage::Lookup => "辞書検索",
+        }
+    }
+}
+
+/// How long one step may run before the thread doing it is given up on
+/// and replaced. Each normally takes tens of milliseconds; warm-up, which
+/// can legitimately take minutes, isn't watched.
+const STALL: Duration = Duration::from_secs(8);
+/// How many given-up threads may still be stuck at once before no more
+/// replacements are started - each one is a thread blocked inside a system
+/// call that will never be joined, so they shouldn't pile up without bound
+/// if whatever they're blocked on wedges every new thread too.
+const MAX_STUCK: u64 = 4;
+
+/// One worker thread's progress, so the main thread can tell a thread
+/// that's blocked inside a call apart from one that's just idle.
+struct Lane {
+    busy: Mutex<(Stage, Instant)>,
+}
+
+impl Lane {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            busy: Mutex::new((Stage::Idle, Instant::now())),
+        })
+    }
+
+    fn set(&self, stage: Stage) {
+        *self.busy.lock().unwrap() = (stage, Instant::now());
+    }
 }
 
 #[derive(Default)]
@@ -84,12 +132,35 @@ struct Shared {
     panics: AtomicU64,
     /// The most recent panic's message, if any - see `panics`.
     last_panic: Mutex<Option<String>>,
+    /// How many OCR attempts in a row Vision has failed, and its most
+    /// recent error. A failure here ends the iteration without a frame,
+    /// and without this nothing anywhere would say so.
+    ocr_failures: AtomicU64,
+    last_ocr_error: Mutex<Option<String>>,
+    /// The thread currently doing the work. Capture has been seen to stop
+    /// after the app's been up for hours with every counter above still
+    /// reading clean and the OS's screen-capture indicator still lit - the
+    /// signature of the thread being blocked inside one of the system calls
+    /// (`CGWindowListCreateImage`, Vision, DCS) rather than failing out of
+    /// it. `Worker::watchdog` replaces a thread stuck like that with a
+    /// fresh one; the old one exits when (if) its call ever returns,
+    /// seeing it's no longer this lane.
+    lane: Mutex<Arc<Lane>>,
+    /// How many threads have been replaced that way, and where the most
+    /// recent one was stuck.
+    restarts: AtomicU64,
+    last_stall: Mutex<Option<String>>,
+    /// Replaced threads that haven't returned yet - see `MAX_STUCK`.
+    stuck: AtomicU64,
 }
 
 pub struct Worker {
     shared: Arc<Shared>,
+    size: CaptureSize,
+    on_frame: fn(Frame),
 }
 
+#[derive(Clone, Copy)]
 pub struct CaptureSize {
     pub left_margin: f64,
     pub width: f64,
@@ -108,13 +179,80 @@ impl Worker {
             capture_failures: AtomicU64::new(0),
             panics: AtomicU64::new(0),
             last_panic: Mutex::new(None),
+            ocr_failures: AtomicU64::new(0),
+            last_ocr_error: Mutex::new(None),
+            lane: Mutex::new(Lane::new()),
+            restarts: AtomicU64::new(0),
+            last_stall: Mutex::new(None),
+            stuck: AtomicU64::new(0),
         });
-        let thread_shared = shared.clone();
+        let worker = Self {
+            shared,
+            size,
+            on_frame,
+        };
+        let lane = worker.shared.lane.lock().unwrap().clone();
+        worker.start_thread(lane, true);
+        worker
+    }
+
+    fn start_thread(&self, lane: Arc<Lane>, warm_up: bool) {
+        let shared = self.shared.clone();
+        let (size, on_frame) = (self.size, self.on_frame);
         std::thread::Builder::new()
             .name("capture-ocr-lookup".into())
-            .spawn(move || run(thread_shared, size, on_frame))
+            .spawn(move || run(shared, lane, size, on_frame, warm_up))
             .expect("failed to start worker thread");
-        Self { shared }
+    }
+
+    /// Replaces the worker thread if it's been stuck in one step for longer
+    /// than `STALL` (see `Shared::lane`). Cheap enough to call on every
+    /// mouse move.
+    pub fn watchdog(&self) {
+        if !self.ready() {
+            return;
+        }
+        let (stage, elapsed) = self.stage();
+        if stage == Stage::Idle
+            || elapsed < STALL
+            || self.shared.stuck.load(Ordering::Relaxed) >= MAX_STUCK
+        {
+            return;
+        }
+        self.shared.stuck.fetch_add(1, Ordering::Relaxed);
+        self.shared.restarts.fetch_add(1, Ordering::Relaxed);
+        *self.shared.last_stall.lock().unwrap() = Some(format!(
+            "{}で {:.0} 秒停止",
+            stage.label(),
+            elapsed.as_secs_f64()
+        ));
+        let lane = Lane::new();
+        *self.shared.lane.lock().unwrap() = lane.clone();
+        self.start_thread(lane, false);
+    }
+
+    /// The step the current worker thread is in, and for how long.
+    pub fn stage(&self) -> (Stage, Duration) {
+        let lane = self.shared.lane.lock().unwrap().clone();
+        let (stage, since) = *lane.busy.lock().unwrap();
+        (stage, since.elapsed())
+    }
+
+    /// How many stuck threads have been replaced, and where the most recent
+    /// one was stuck - see `Shared::lane`.
+    pub fn restarts(&self) -> (u64, Option<String>) {
+        (
+            self.shared.restarts.load(Ordering::Relaxed),
+            self.shared.last_stall.lock().unwrap().clone(),
+        )
+    }
+
+    /// How many OCR attempts in a row have failed, and the latest error.
+    pub fn ocr_failures(&self) -> (u64, Option<String>) {
+        (
+            self.shared.ocr_failures.load(Ordering::Relaxed),
+            self.shared.last_ocr_error.lock().unwrap().clone(),
+        )
     }
 
     /// Asks for the pipeline to run at `(x, y)`, replacing any position
@@ -125,7 +263,7 @@ impl Worker {
         job.requested_at = Some(Instant::now());
         job.epoch = epoch;
         job.seq += 1;
-        self.shared.wake.notify_one();
+        self.shared.wake.notify_all();
     }
 
     /// Re-runs the pipeline at the last requested position, for when a
@@ -135,7 +273,7 @@ impl Worker {
         if job.pos.is_some() {
             job.requested_at = Some(Instant::now());
             job.seq += 1;
-            self.shared.wake.notify_one();
+            self.shared.wake.notify_all();
         }
     }
 
@@ -179,7 +317,13 @@ fn cursor_within(rect: CGRect, x: f64, y: f64, left_margin: f64) -> bool {
         && (y - mid_y).abs() <= rect.size.height / 4.0
 }
 
-fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
+fn run(
+    shared: Arc<Shared>,
+    lane: Arc<Lane>,
+    size: CaptureSize,
+    on_frame: fn(Frame),
+    warm_up: bool,
+) {
     // DictionaryServices refs aren't shared across threads; this thread
     // owns its own.
     let dict_services = DictionaryServices::load();
@@ -187,16 +331,21 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
     let mut dict = dict_services.find(&dict_name);
 
     // Vision loads its model and DCS its index on first use, which would
-    // otherwise stall the first Command press by most of a second.
-    objc2::rc::autoreleasepool(|_| {
-        if let Some((image, _)) = capture::capture_region(0.0, 0.0, 0.0, 200.0, size.height) {
-            ocr::recognize(&image);
-        }
-        if let Some(d) = dict {
-            dcs::lookup_all(d, "warm up");
-        }
-    });
-    shared.ready.store(true, Ordering::Relaxed);
+    // otherwise stall the first Command press by most of a second. A
+    // replacement thread skips this: the models are already loaded, and
+    // the call it was replaced over might be the one that would block.
+    if warm_up {
+        objc2::rc::autoreleasepool(|_| {
+            if let Some((image, _)) = capture::capture_region(0.0, 0.0, 0.0, 200.0, size.height)
+            {
+                ocr::recognize(&image);
+            }
+            if let Some(d) = dict {
+                dcs::lookup_all(d, "warm up");
+            }
+        });
+        shared.ready.store(true, Ordering::Relaxed);
+    }
 
     // The last full OCR: capture rect, its image, and what Vision found.
     let mut last_ocr: Option<(CGRect, CFRetained<CGImage>, ocr::Recognized)> = None;
@@ -238,6 +387,7 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
         // just relying on Rust's default per-thread unwind behavior.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         objc2::rc::autoreleasepool(|_| {
+            lane.set(Stage::Capture);
             // OCR is the slow step (~70 ms). While the cursor slides along
             // the line it last recognized, re-capture that same rect instead
             // (~20 ms): if the pixels haven't changed, the old recognition
@@ -277,8 +427,18 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
                     (old_image, rect, recognized)
                 }
                 _ => {
-                    let recognized = ocr::recognize(&now)?;
-                    (now, rect, recognized)
+                    lane.set(Stage::Ocr);
+                    match ocr::recognize_checked(&now) {
+                        Ok(recognized) => {
+                            shared.ocr_failures.store(0, Ordering::Relaxed);
+                            (now, rect, recognized)
+                        }
+                        Err(error) => {
+                            shared.ocr_failures.fetch_add(1, Ordering::Relaxed);
+                            *shared.last_ocr_error.lock().unwrap() = Some(error);
+                            return None;
+                        }
+                    }
                 }
             };
             // Vision's normalized, bottom-left-origin convention; the capture
@@ -293,6 +453,7 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
                 Some(hit) => {
                     let stale = last_lookup.as_ref().is_none_or(|(p, _)| p != &hit.phrase);
                     if stale {
+                        lane.set(Stage::Lookup);
                         let html = dict
                             .map(|d| dcs::lookup_all(d, &hit.phrase))
                             .filter(|entries| !entries.is_empty())
@@ -319,6 +480,13 @@ fn run(shared: Arc<Shared>, size: CaptureSize, on_frame: fn(Frame)) {
             })
         })
         }));
+        lane.set(Stage::Idle);
+        // Replaced by `Worker::watchdog` while this iteration was stuck:
+        // a newer thread owns the pipeline now.
+        if !Arc::ptr_eq(&shared.lane.lock().unwrap(), &lane) {
+            shared.stuck.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
         let frame = match outcome {
             Ok(frame) => frame,
             Err(payload) => {

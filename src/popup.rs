@@ -9,6 +9,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua,
     NSAttributedStringAppKitDocumentFormats, NSBackingStoreType, NSBezierPath, NSColor, NSFont,
     NSFontAttributeName, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageView,
     NSPasteboard, NSPasteboardWriting, NSScreen, NSTextField, NSWindow,
@@ -80,6 +81,13 @@ impl Popup {
             // The window itself is transparent; the glass backdrop below
             // supplies the actual panel background.
             window.setBackgroundColor(Some(&NSColor::clearColor()));
+            // Every text color in `format` is a pale tone picked for a dark
+            // backdrop. Under the light system appearance the glass below
+            // renders as a light gray even with its dark tint, leaving that
+            // text washed out, so the popup always takes the dark look.
+            if let Some(dark) = NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) {
+                window.setAppearance(Some(&dark));
+            }
             window.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::Stationary

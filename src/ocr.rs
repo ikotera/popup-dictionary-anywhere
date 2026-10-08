@@ -40,8 +40,8 @@ pub struct OcrHit {
 /// Debug helper: dumps every recognized line's text and bounding box.
 pub fn debug_dump(image: &CFRetained<CGImage>) {
     match recognize_text(image) {
-        None => println!("(no OCR results)"),
-        Some(observations) => {
+        Err(_) => println!("(no OCR results)"),
+        Ok(observations) => {
             for obs in observations.iter() {
                 let bbox: CGRect = unsafe { obs.boundingBox() };
                 let candidates = obs.topCandidates(1);
@@ -62,6 +62,11 @@ pub fn debug_dump(image: &CFRetained<CGImage>) {
 pub struct Recognized(Retained<NSArray<VNRecognizedTextObservation>>);
 
 pub fn recognize(image: &CFRetained<CGImage>) -> Option<Recognized> {
+    recognize_checked(image).ok()
+}
+
+/// [`recognize`], but saying why Vision came back with nothing.
+pub fn recognize_checked(image: &CFRetained<CGImage>) -> Result<Recognized, String> {
     recognize_text(image).map(Recognized)
 }
 
@@ -140,7 +145,7 @@ pub fn hit_at(recognized: &Recognized, cursor_nx: f64, cursor_ny: f64) -> Option
 
 fn recognize_text(
     image: &CFRetained<CGImage>,
-) -> Option<Retained<NSArray<VNRecognizedTextObservation>>> {
+) -> Result<Retained<NSArray<VNRecognizedTextObservation>>, String> {
     unsafe {
         let options: Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> =
             NSDictionary::dictionary();
@@ -166,9 +171,11 @@ fn recognize_text(
 
         let request_as_base = request.clone().into_super().into_super();
         let requests = NSArray::from_slice(&[&*request_as_base]);
-        handler.performRequests_error(&requests).ok()?;
+        handler
+            .performRequests_error(&requests)
+            .map_err(|e| e.localizedDescription().to_string())?;
 
-        request.results()
+        request.results().ok_or_else(|| "Vision returned no results".to_string())
     }
 }
 

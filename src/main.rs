@@ -227,6 +227,7 @@ impl AppState {
     fn debug_tick(&self, mtm: MainThreadMarker) {
         self.screen_ok.set(CGPreflightScreenCaptureAccess());
         let (x, y) = popup::cursor_position(mtm);
+        self.worker.watchdog();
         self.worker.request(x, y, self.epoch.get());
         let stale = self
             .last_frame_at
@@ -237,10 +238,28 @@ impl AppState {
             let body = if !self.worker.ready() {
                 warming_up_html()
             } else if self.screen_ok.get() {
-                format::warning_html(
-                    "画面を読み取れていません",
-                    &["カーソル周辺のキャプチャが返ってきません。"],
-                )
+                let (stage, elapsed) = self.worker.stage();
+                let (ocr_failures, _) = self.worker.ocr_failures();
+                if stage != worker::Stage::Idle && elapsed > FRAME_TIMEOUT {
+                    format::warning_html(
+                        "処理が止まっています",
+                        &[&format!(
+                            "{}が {:.0} 秒返ってきません。しばらくすると自動で再起動します。",
+                            stage.label(),
+                            elapsed.as_secs_f64()
+                        )],
+                    )
+                } else if ocr_failures > 0 {
+                    format::warning_html(
+                        "文字認識に失敗しています",
+                        &["キャプチャはできていますが、文字認識がエラーを返しています。"],
+                    )
+                } else {
+                    format::warning_html(
+                        "画面を読み取れていません",
+                        &["カーソル周辺のキャプチャが返ってきません。"],
+                    )
+                }
             } else {
                 self.screen_permission_html()
             };
@@ -393,6 +412,35 @@ impl AppState {
                     count > 0,
                 )
             },
+            {
+                let (stage, elapsed) = self.worker.stage();
+                let (count, last) = self.worker.restarts();
+                let now = match stage {
+                    worker::Stage::Idle => "待機中".to_string(),
+                    _ => format!("{} 実行中 {:.1} 秒", stage.label(), elapsed.as_secs_f64()),
+                };
+                (
+                    "ワーカー",
+                    match (count, last) {
+                        (0, _) => now,
+                        (n, Some(msg)) => format!("{now}／再起動 {n} 回（直近: {msg}）"),
+                        (n, None) => format!("{now}／再起動 {n} 回"),
+                    },
+                    stage != worker::Stage::Idle && elapsed > FRAME_TIMEOUT,
+                )
+            },
+            {
+                let (failures, last) = self.worker.ocr_failures();
+                (
+                    "文字認識",
+                    match (failures, last) {
+                        (0, _) => "正常".to_string(),
+                        (n, Some(msg)) => format!("連続 {n} 回失敗中／直近: {msg}"),
+                        (n, None) => format!("連続 {n} 回失敗中"),
+                    },
+                    failures > 0,
+                )
+            },
             (
                 "表示設定",
                 format!("{} {:.0} pt", config.font_family, config.font_size),
@@ -482,6 +530,7 @@ impl AppState {
         self.mouse_events.set(self.mouse_events.get() + 1);
         self.last_event_at.set(Some(Instant::now()));
         if self.running() {
+            self.worker.watchdog();
             self.worker.request(x, y, self.epoch.get());
         }
     }
