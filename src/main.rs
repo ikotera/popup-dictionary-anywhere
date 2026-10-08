@@ -124,6 +124,9 @@ thread_local! {
     /// back on after macOS disables it.
     static TAP_PORT: Cell<*mut std::ffi::c_void> =
         const { Cell::new(std::ptr::null_mut()) };
+    /// Same, for the tap that watches the extra mouse buttons.
+    static MOUSE_TAP_PORT: Cell<*mut std::ffi::c_void> =
+        const { Cell::new(std::ptr::null_mut()) };
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -146,6 +149,8 @@ pub fn settings_changed() {
     if let Some(app) = APP.with(|a| a.borrow().clone()) {
         let debug = config::get().debug;
         app.popup.reload_settings(debug);
+        // The colors may have changed even if light/dark didn't.
+        app.sync_theme(true);
         app.dict_ok.set(dictionary_available());
         if !debug && !app.active.get() {
             app.popup.hide();
@@ -189,6 +194,25 @@ impl AppState {
         self.active.get() || self.debug()
     }
 
+    /// Puts the popup on the light or dark scheme the settings call for -
+    /// following the system's own setting in `Appearance::Auto`, which is
+    /// checked here on every refresh rather than observed, since a refresh
+    /// is the only time the difference would show. `force` re-applies it
+    /// unchanged, for when the scheme's colors themselves were edited.
+    fn sync_theme(&self, force: bool) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let dark = match config::get().appearance {
+            config::Appearance::Auto => popup::system_dark(mtm),
+            config::Appearance::Light => false,
+            config::Appearance::Dark => true,
+        };
+        if force || dark != self.popup.is_dark() {
+            self.popup.apply_theme(dark);
+        }
+    }
+
     /// Switches the popup on or off. On, it follows the cursor until it's
     /// switched off again. In debug mode the popup itself stays up either
     /// way, and this only changes what the status block reports.
@@ -197,6 +221,7 @@ impl AppState {
         self.active.set(active);
         menubar::set_running(self.running());
         if active {
+            self.sync_theme(false);
             self.screen_ok.set(CGPreflightScreenCaptureAccess());
             self.epoch.set(self.epoch.get() + 1);
             self.worker.request(x, y, self.epoch.get());
@@ -225,6 +250,7 @@ impl AppState {
     /// One debug refresh: ask for a frame at wherever the cursor is, and if
     /// none has arrived recently, put the status up on its own.
     fn debug_tick(&self, mtm: MainThreadMarker) {
+        self.sync_theme(false);
         self.screen_ok.set(CGPreflightScreenCaptureAccess());
         let (x, y) = popup::cursor_position(mtm);
         self.worker.watchdog();
@@ -316,6 +342,14 @@ impl AppState {
                     yes_no(self.trigger_held.get()),
                     yes_no(self.tap_pending.get()),
                 ),
+                false,
+            ),
+            (
+                "起動マウスボタン",
+                match config.mouse_trigger {
+                    Some(button) => format!("ボタン {button}"),
+                    None => "なし".to_string(),
+                },
                 false,
             ),
             (
@@ -517,10 +551,33 @@ impl AppState {
         unsafe { NSBeep() };
     }
 
-    /// Switches the event tap back on after macOS disabled it.
-    fn reenable_tap(&self) {
+    /// An extra mouse button (CG numbering, 0 = left) went down or up.
+    /// Returns whether it's the configured trigger button, in which case it
+    /// toggles the popup on the press and both events are swallowed - left
+    /// to through, button 4 or 5 would also go back/forward in a browser.
+    fn other_mouse(&self, cg_button: i64, down: bool, x: f64, y: f64) -> bool {
+        self.last_event_at.set(Some(Instant::now()));
+        let is_trigger = config::get()
+            .mouse_trigger
+            .is_some_and(|button| i64::from(button) == cg_button + 1);
+        if is_trigger {
+            if down {
+                self.toggle(x, y);
+            }
+        } else if down {
+            self.other_input();
+        }
+        is_trigger
+    }
+
+    /// Switches an event tap back on after macOS disabled it.
+    fn reenable_tap(&self, mouse_tap: bool) {
         self.tap_disabled.set(self.tap_disabled.get() + 1);
-        let port = TAP_PORT.with(|port| port.get());
+        let port = if mouse_tap {
+            MOUSE_TAP_PORT.with(|port| port.get())
+        } else {
+            TAP_PORT.with(|port| port.get())
+        };
         if !port.is_null() {
             unsafe { CGEventTapEnable(port, true) };
         }
@@ -541,6 +598,7 @@ impl AppState {
         if !self.running() || frame.epoch != self.epoch.get() {
             return;
         }
+        self.sync_theme(false);
         self.frames.set(self.frames.get() + 1);
         self.last_frame_at.set(Some(Instant::now()));
         let latency = frame.requested_at.elapsed().as_secs_f64() * 1000.0;
@@ -1122,7 +1180,7 @@ fn main() {
                     // dead, so without switching it back on the app just
                     // silently stops responding until it's relaunched.
                     CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
-                        state.reenable_tap()
+                        state.reenable_tap(false)
                     }
                     _ => {}
                 }
@@ -1149,6 +1207,50 @@ fn main() {
     tap.enable();
     TAP_PORT.with(|port| port.set(tap.mach_port().as_concrete_TypeRef().cast()));
     state.tap_ok.set(true);
+
+    // The extra mouse buttons get a tap of their own: swallowing the trigger
+    // button's clicks needs an active (filtering) tap, and keeping it to
+    // just these events leaves mouse moves and keystrokes on the passive
+    // tap above, where a slow callback can't hold up the user's input.
+    // SAFETY: as for the tap above.
+    let mouse_tap = unsafe {
+        CGEventTap::new_unchecked(
+            CGEventTapLocation::Session,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            vec![CGEventType::OtherMouseDown, CGEventType::OtherMouseUp],
+            |_proxy, etype, event| {
+                let loc = event.location();
+                let button = event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER);
+                let swallow = match etype {
+                    CGEventType::OtherMouseDown => state.other_mouse(button, true, loc.x, loc.y),
+                    CGEventType::OtherMouseUp => state.other_mouse(button, false, loc.x, loc.y),
+                    CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput => {
+                        state.reenable_tap(true);
+                        false
+                    }
+                    _ => false,
+                };
+                if swallow {
+                    CallbackResult::Drop
+                } else {
+                    CallbackResult::Keep
+                }
+            },
+        )
+    };
+    // Without it only the mouse-button trigger is lost; the keyboard one
+    // above still works, so this isn't worth an alert of its own.
+    let _mouse_source = mouse_tap.as_ref().ok().map(|mouse_tap| {
+        let source = mouse_tap
+            .mach_port()
+            .create_runloop_source(0)
+            .expect("run loop source");
+        CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+        mouse_tap.enable();
+        MOUSE_TAP_PORT.with(|port| port.set(mouse_tap.mach_port().as_concrete_TypeRef().cast()));
+        source
+    });
     // The tap is in place, but may not see anything outside this app, and
     // may have nothing to read - and none of that changes until a relaunch.
     permissions::show_missing_permissions_alert(mtm, permission_status);

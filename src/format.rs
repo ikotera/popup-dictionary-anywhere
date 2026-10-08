@@ -47,16 +47,38 @@ const SENSE_MARKERS_2CHAR: &[&str] = &[
 const SENSE_MARKERS_1CHAR: &[&str] = &["名", "形", "動", "副", "前", "冠", "定", "不", "略"];
 const FREQ_LABEL: &str = "頻度";
 
-/// Headword and the definition text proper.
-const PINK: &str = "#f2b4d8";
-/// Structure: part-of-speech headings and sense numbers.
-const SENSE_GREEN: &str = "#a8e6a1";
+// The colors below are placeholders, swapped for the current scheme's by
+// [`themed`] right before the popup renders - so HTML built (and cached) on
+// the worker thread stays valid when the system switches between light and
+// dark, or the colors are changed in the settings.
+
+/// Headword and the definition text proper (`Scheme::headword`).
+const PINK: &str = "@@pda:head@@";
+/// Structure: part-of-speech headings and sense numbers
+/// (`Scheme::structure`).
+const SENSE_GREEN: &str = "@@pda:structure@@";
 /// Everything supporting: pronunciation, inflections, bracketed asides,
-/// examples, 補 notes, field tags, cross-references.
-const GRAY: &str = "#b0b0b0";
+/// examples, 補 notes, field tags, cross-references (`Scheme::text`).
+const GRAY: &str = "@@pda:text@@";
 /// Something the user has to act on: a missing permission, a dictionary
-/// that isn't installed.
-const WARN: &str = "#ff9a9a";
+/// that isn't installed. Fixed per appearance rather than configurable.
+const WARN: &str = "@@pda:warn@@";
+/// Divider lines between entries. Also fixed per appearance.
+const RULE: &str = "@@pda:rule@@";
+
+/// Fills in the color placeholders in `html` with `scheme`'s colors.
+pub fn themed(html: &str, scheme: &crate::config::Scheme, dark: bool) -> String {
+    let (warn, rule) = if dark {
+        ("#FF9A9A", "#444444")
+    } else {
+        ("#D0302F", "#CCCCCC")
+    };
+    html.replace(PINK, &scheme.headword)
+        .replace(SENSE_GREEN, &scheme.structure)
+        .replace(GRAY, &scheme.text)
+        .replace(WARN, warn)
+        .replace(RULE, rule)
+}
 /// Text sizes, derived from the configured base size.
 fn sizes() -> (f64, f64, f64) {
     let base = crate::config::get().font_size;
@@ -103,7 +125,7 @@ pub fn to_badged_html(entries: &[crate::dcs::Entry]) -> String {
             }
         }
     }
-    wrap(&parts.join("<hr style=\"border:none;border-top:1px solid #444;margin:10px 0;\">"))
+    wrap(&parts.join("<hr style=\"border:none;border-top:1px solid @@pda:rule@@;margin:10px 0;\">"))
 }
 
 fn single_entry_html(headword: &str, definition: &str) -> String {
@@ -221,7 +243,7 @@ pub fn with_debug_status(rows: &[(&str, String, bool)], html: &str) -> String {
             escape(value)
         ));
     }
-    block.push_str("</div><hr style=\"border:none;border-top:1px solid #444;margin:6px 0;\">");
+    block.push_str("</div><hr style=\"border:none;border-top:1px solid @@pda:rule@@;margin:6px 0;\">");
     // `wrap` always opens the document with a literal `<body>`.
     match html.split_once("<body>") {
         Some((head, rest)) => format!("{head}<body>{block}{rest}"),
@@ -866,7 +888,7 @@ mod markup {
             return None;
         }
         let blocks: Vec<String> = groups.iter().map(|g| render_group(headword, g)).collect();
-        Some(blocks.join("<hr style=\"border:none;border-top:1px solid #444;margin:10px 0;\">"))
+        Some(blocks.join("<hr style=\"border:none;border-top:1px solid @@pda:rule@@;margin:10px 0;\">"))
     }
 
     /// Same parse as [`render`], but returns each `d:title` group

@@ -10,7 +10,8 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSBezierPath, NSButton, NSColor, NSControl, NSEvent, NSEventMask,
+    NSApplication, NSBezierPath, NSButton, NSColor, NSColorPanel, NSColorSpace, NSColorWell,
+    NSColorWellStyle, NSControl, NSEvent, NSEventMask, NSSlider,
     NSEventModifierFlags, NSEventType, NSFont, NSFontManager, NSGlassEffectView,
     NSGlassEffectViewStyle, NSImage, NSMenu, NSMenuItem, NSPopUpButton, NSPopover,
     NSPopoverBehavior, NSStatusBar, NSStatusBarButton, NSStatusItem, NSTextField, NSView,
@@ -19,7 +20,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSRectEdge, NSString};
 
-use crate::config::{self, CaptureKey, Config, ModifierCombo, Trigger};
+use crate::config::{self, Appearance, CaptureKey, Config, ModifierCombo, Scheme, Trigger};
 use crate::dcs::DictionaryServices;
 
 /// The menu-bar icon, drawn white so macOS can tint it for the current
@@ -45,6 +46,53 @@ mod tag {
     pub const OPEN_SCREEN_RECORDING: isize = 8;
     pub const OPEN_INPUT_MONITORING: isize = 9;
     pub const CAPTURE_KEY: isize = 10;
+    pub const MOUSE_TRIGGER: isize = 11;
+    pub const APPEARANCE: isize = 12;
+    /// Color wells: `COLOR + scheme * 4 + field`, scheme 0 = light, 1 =
+    /// dark, field in `SCHEME_FIELDS` order.
+    pub const COLOR: isize = 20;
+    /// Glass sliders: `GLASS + scheme`.
+    pub const GLASS: isize = 30;
+}
+
+/// The scheme colors the panel offers, in row order.
+const SCHEME_FIELDS: [&str; 4] = ["見出し語・定義", "品詞・語義番号", "その他の文字", "背景"];
+
+fn scheme_color(scheme: &mut Scheme, field: usize) -> &mut String {
+    match field {
+        0 => &mut scheme.headword,
+        1 => &mut scheme.structure,
+        2 => &mut scheme.text,
+        _ => &mut scheme.background,
+    }
+}
+
+/// `color` as `#RRGGBB`, converted to sRGB first (the color panel can
+/// hand back colors in other spaces).
+fn hex_from_color(color: &NSColor) -> Option<String> {
+    let srgb = color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())?;
+    let channel = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(format!(
+        "#{:02X}{:02X}{:02X}",
+        channel(srgb.redComponent()),
+        channel(srgb.greenComponent()),
+        channel(srgb.blueComponent()),
+    ))
+}
+
+/// The mouse-trigger menu: "none", then each of `config::MOUSE_BUTTONS`.
+fn mouse_trigger_items() -> Vec<(Option<u8>, String)> {
+    let mut items = vec![(None, "なし".to_string())];
+    for button in config::MOUSE_BUTTONS {
+        let name = match button {
+            3 => "ボタン 3（中ボタン）".to_string(),
+            4 => "ボタン 4（戻る）".to_string(),
+            5 => "ボタン 5（進む）".to_string(),
+            n => format!("ボタン {n}"),
+        };
+        items.push((Some(button), name));
+    }
+    items
 }
 
 /// The settings controls, kept so they can be re-read from the saved
@@ -57,6 +105,13 @@ struct Controls {
     font_size: Retained<NSPopUpButton>,
     launch_at_login: Retained<NSButton>,
     debug: Retained<NSButton>,
+    mouse_trigger: Retained<NSPopUpButton>,
+    appearance: Retained<NSPopUpButton>,
+    /// Light scheme's wells in `SCHEME_FIELDS` order, then dark's.
+    colors: Vec<Retained<NSColorWell>>,
+    /// Light, dark.
+    glass: Vec<Retained<NSSlider>>,
+    glass_labels: Vec<Retained<NSTextField>>,
 }
 
 #[derive(Default)]
@@ -120,6 +175,16 @@ define_class!(
         #[unsafe(method(saveClicked:))]
         fn save_clicked(&self, _sender: Option<&AnyObject>) {
             self.save_settings();
+        }
+
+        #[unsafe(method(resetColorsClicked:))]
+        fn reset_colors_clicked(&self, _sender: Option<&AnyObject>) {
+            {
+                let mut draft = self.ivars().draft.borrow_mut();
+                draft.light = Scheme::default_light();
+                draft.dark = Scheme::default_dark();
+            }
+            self.refresh_controls();
         }
 
         #[unsafe(method(cancelClicked:))]
@@ -234,6 +299,14 @@ impl MenuBarController {
     }
 
     fn close_settings(&self) {
+        if let Some(controls) = self.ivars().controls.borrow().as_ref() {
+            for well in &controls.colors {
+                well.deactivate();
+            }
+        }
+        if NSColorPanel::sharedColorPanelExists(self.mtm()) {
+            NSColorPanel::sharedColorPanel(self.mtm()).close();
+        }
         if let Some(popover) = self.ivars().popover.borrow().as_ref() {
             unsafe { popover.performClose(None) };
         }
@@ -334,6 +407,30 @@ impl MenuBarController {
             .launch_at_login
             .setState(if config.launch_at_login { 1 } else { 0 });
         controls.debug.setState(if config.debug { 1 } else { 0 });
+        select(
+            &controls.mouse_trigger,
+            mouse_trigger_items()
+                .iter()
+                .position(|(b, _)| *b == config.mouse_trigger),
+        );
+        select(
+            &controls.appearance,
+            Appearance::ALL.iter().position(|a| *a == config.appearance),
+        );
+        for (index, scheme) in [config.light.clone(), config.dark.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            let mut scheme = scheme;
+            for field in 0..SCHEME_FIELDS.len() {
+                let hex = scheme_color(&mut scheme, field).clone();
+                controls.colors[index * SCHEME_FIELDS.len() + field]
+                    .setColor(&crate::popup::color_from_hex(&hex, 1.0));
+            }
+            controls.glass[index].setDoubleValue(scheme.glass * 100.0);
+            controls.glass_labels[index]
+                .setStringValue(&NSString::from_str(&format!("{:.0}%", scheme.glass * 100.0)));
+        }
     }
 
     fn save_settings(&self) {
@@ -373,9 +470,10 @@ impl MenuBarController {
         let popover = NSPopover::new(mtm);
         popover.setContentViewController(Some(&controller));
         popover.setContentSize(size);
-        // Transient: clicking anywhere else closes it, like the menu-bar
-        // sound and Wi-Fi panels.
-        popover.setBehavior(NSPopoverBehavior::Transient);
+        // Semi-transient: clicking outside the app closes it, like the
+        // menu-bar sound and Wi-Fi panels, but the color panel the color
+        // wells open (a window of this app) doesn't.
+        popover.setBehavior(NSPopoverBehavior::Semitransient);
         popover.setAnimates(true);
         popover
     }
@@ -387,8 +485,8 @@ impl MenuBarController {
         *self.ivars().draft.borrow_mut() = config.clone();
         let width = 380.0;
         let row_height = 30.0;
-        let rows = 10.0;
-        let height = rows * row_height + 86.0;
+        let rows = 17.0;
+        let height = rows * row_height + 96.0;
 
         let view = NSView::initWithFrame(
             NSView::alloc(mtm),
@@ -461,6 +559,25 @@ impl MenuBarController {
             .unwrap_or(0);
         let trigger_popup = self.popup(trigger_frame, &triggers, selected, tag::TRIGGER);
         row("起動キー", &trigger_popup, y);
+        y -= row_height;
+
+        let mouse_items = mouse_trigger_items();
+        let mouse_trigger_popup = self.popup(
+            CGRect {
+                origin: CGPoint { x: field_x, y },
+                size: CGSize {
+                    width: field_w,
+                    height: 25.0,
+                },
+            },
+            &mouse_items.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+            mouse_items
+                .iter()
+                .position(|(b, _)| *b == config.mouse_trigger)
+                .unwrap_or(0),
+            tag::MOUSE_TRIGGER,
+        );
+        row("起動マウスボタン", &mouse_trigger_popup, y);
         y -= row_height;
 
         let capture_frame = CGRect {
@@ -540,6 +657,175 @@ impl MenuBarController {
             tag::FONT_SIZE,
         );
         row("フォントサイズ", &size_popup, y);
+        y -= row_height;
+
+        let appearance_popup = self.popup(
+            CGRect {
+                origin: CGPoint { x: field_x, y },
+                size: CGSize {
+                    width: field_w,
+                    height: 25.0,
+                },
+            },
+            &Appearance::ALL
+                .iter()
+                .map(|a| a.label().to_string())
+                .collect::<Vec<_>>(),
+            Appearance::ALL
+                .iter()
+                .position(|a| *a == config.appearance)
+                .unwrap_or(0),
+            tag::APPEARANCE,
+        );
+        row("配色", &appearance_popup, y);
+        y -= row_height - 4.0;
+
+        // The two schemes side by side, one column each.
+        let column_w = 96.0;
+        let column_x = [field_x, field_x + column_w + 8.0];
+        for (x, title) in column_x.iter().zip(["ライト", "ダーク"]) {
+            let heading = self.label(
+                title,
+                CGRect {
+                    origin: CGPoint { x: *x, y },
+                    size: CGSize {
+                        width: column_w,
+                        height: 18.0,
+                    },
+                },
+            );
+            view.addSubview(&heading);
+        }
+        y -= row_height - 6.0;
+
+        let mut colors = Vec::new();
+        let mut field_y = Vec::new();
+        for field in SCHEME_FIELDS {
+            field_y.push(y);
+            let text = self.label(
+                field,
+                CGRect {
+                    origin: CGPoint {
+                        x: 24.0,
+                        y: y + 3.0,
+                    },
+                    size: CGSize {
+                        width: label_w,
+                        height: 20.0,
+                    },
+                },
+            );
+            view.addSubview(&text);
+            y -= row_height;
+        }
+        for (scheme_index, scheme) in [config.light.clone(), config.dark.clone()]
+            .into_iter()
+            .enumerate()
+        {
+            let mut scheme = scheme;
+            for (field, field_y) in field_y.iter().enumerate() {
+                let well = NSColorWell::colorWellWithStyle(NSColorWellStyle::Default, mtm);
+                well.setFrame(CGRect {
+                    origin: CGPoint {
+                        x: column_x[scheme_index],
+                        y: *field_y,
+                    },
+                    size: CGSize {
+                        width: 52.0,
+                        height: 24.0,
+                    },
+                });
+                well.setSupportsAlpha(false);
+                well.setColor(&crate::popup::color_from_hex(
+                    scheme_color(&mut scheme, field),
+                    1.0,
+                ));
+                well.setTag(tag::COLOR + (scheme_index * SCHEME_FIELDS.len() + field) as isize);
+                unsafe {
+                    well.setTarget(Some(&*self));
+                    well.setAction(Some(sel!(settingChanged:)));
+                }
+                view.addSubview(&well);
+                colors.push(well);
+            }
+        }
+
+        // Glass: 0% is the plain background color, 100% bare glass.
+        let glass_text = self.label(
+            "ガラス効果",
+            CGRect {
+                origin: CGPoint {
+                    x: 24.0,
+                    y: y + 3.0,
+                },
+                size: CGSize {
+                    width: label_w,
+                    height: 20.0,
+                },
+            },
+        );
+        view.addSubview(&glass_text);
+        let mut glass = Vec::new();
+        let mut glass_labels = Vec::new();
+        for (scheme_index, scheme) in [&config.light, &config.dark].into_iter().enumerate() {
+            let slider = unsafe {
+                NSSlider::sliderWithValue_minValue_maxValue_target_action(
+                    scheme.glass * 100.0,
+                    0.0,
+                    100.0,
+                    Some(&*self),
+                    Some(sel!(settingChanged:)),
+                    mtm,
+                )
+            };
+            slider.setFrame(CGRect {
+                origin: CGPoint {
+                    x: column_x[scheme_index],
+                    y,
+                },
+                size: CGSize {
+                    width: 60.0,
+                    height: 24.0,
+                },
+            });
+            slider.setContinuous(true);
+            slider.setTag(tag::GLASS + scheme_index as isize);
+            view.addSubview(&slider);
+            let percent = self.label(
+                &format!("{:.0}%", scheme.glass * 100.0),
+                CGRect {
+                    origin: CGPoint {
+                        x: column_x[scheme_index] + 62.0,
+                        y: y + 3.0,
+                    },
+                    size: CGSize {
+                        width: 36.0,
+                        height: 18.0,
+                    },
+                },
+            );
+            view.addSubview(&percent);
+            glass.push(slider);
+            glass_labels.push(percent);
+        }
+        y -= row_height;
+
+        let reset = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("配色を初期値に戻す"),
+                Some(&*self),
+                Some(sel!(resetColorsClicked:)),
+                mtm,
+            )
+        };
+        reset.setFrame(CGRect {
+            origin: CGPoint { x: field_x, y },
+            size: CGSize {
+                width: 160.0,
+                height: 24.0,
+            },
+        });
+        view.addSubview(&reset);
         y -= row_height + 4.0;
 
         let login = self.checkbox(
@@ -580,6 +866,11 @@ impl MenuBarController {
             font_size: size_popup,
             launch_at_login: login,
             debug,
+            mouse_trigger: mouse_trigger_popup,
+            appearance: appearance_popup,
+            colors,
+            glass,
+            glass_labels,
         });
 
         let status = self.label(
@@ -730,6 +1021,42 @@ impl MenuBarController {
             }
             tag::LAUNCH_AT_LOGIN => draft.launch_at_login = sender.integerValue() != 0,
             tag::DEBUG => draft.debug = sender.integerValue() != 0,
+            tag::MOUSE_TRIGGER => {
+                draft.mouse_trigger = mouse_trigger_items()
+                    .get(index() as usize)
+                    .and_then(|(b, _)| *b);
+            }
+            tag::APPEARANCE => {
+                draft.appearance = *Appearance::ALL
+                    .get(index() as usize)
+                    .unwrap_or(&Appearance::Auto);
+            }
+            t if (tag::COLOR..tag::COLOR + 2 * SCHEME_FIELDS.len() as isize).contains(&t) => {
+                let offset = (t - tag::COLOR) as usize;
+                let well: &NSColorWell = unsafe { &*(sender as *const NSControl as *const _) };
+                if let Some(hex) = hex_from_color(&well.color()) {
+                    let scheme = if offset < SCHEME_FIELDS.len() {
+                        &mut draft.light
+                    } else {
+                        &mut draft.dark
+                    };
+                    *scheme_color(scheme, offset % SCHEME_FIELDS.len()) = hex;
+                }
+            }
+            t if t == tag::GLASS || t == tag::GLASS + 1 => {
+                let percent = sender.doubleValue().round();
+                let scheme_index = (t - tag::GLASS) as usize;
+                let scheme = if scheme_index == 0 {
+                    &mut draft.light
+                } else {
+                    &mut draft.dark
+                };
+                scheme.glass = percent / 100.0;
+                if let Some(controls) = self.ivars().controls.borrow().as_ref() {
+                    controls.glass_labels[scheme_index]
+                        .setStringValue(&NSString::from_str(&format!("{percent:.0}%")));
+                }
+            }
             _ => {}
         }
     }

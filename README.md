@@ -51,6 +51,11 @@ Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
   don't toggle anything, because a key press while the trigger is held
   cancels it. Other trigger choices are ⌘⇧ Command+Shift and ⌃⌘
   Command+Control.
+- **A mouse button can toggle it too** (起動マウスボタン in the settings):
+  any of buttons 3-10, numbered the way mouse utilities do - 3 is the
+  middle button, 4/5 back/forward. It works alongside the keyboard trigger,
+  and its clicks are swallowed so that, say, button 4 doesn't also send the
+  browser back.
 - **Tap the capture key** (⌥⌃ Option+Control by default) while the popup is
   showing to copy exactly what it displays to the clipboard, for reporting
   formatting bugs - a screenshot without a separate screen-capture tool.
@@ -63,6 +68,13 @@ Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
 - **Settings** drop down from the menu-bar icon on a left click, the way the
   sound and Wi-Fi panels do. Edits are only applied by **設定を保存**;
   **キャンセル** discards them.
+- **Colors** (配色): a light and a dark scheme, each with its own headword/
+  definition, structure (part of speech, sense numbers), other-text and
+  background colors and a glass amount - 0% is the solid background color,
+  100% bare Liquid Glass. The popup follows the system's light/dark setting
+  by default, or can be pinned to either. Light defaults to #A020F0 /
+  #0000FF / black on white; dark keeps the original pink/green/gray on
+  near-black.
 - **Quit** from the right-click menu on the menu-bar icon.
 - **Debug mode** keeps the popup on screen continuously - pinned to the
   bottom-right, refreshed on a timer, regardless of the trigger key - and

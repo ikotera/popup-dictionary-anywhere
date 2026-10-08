@@ -9,8 +9,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua,
-    NSAttributedStringAppKitDocumentFormats, NSBackingStoreType, NSBezierPath, NSColor, NSFont,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSApplication, NSAttributedStringAppKitDocumentFormats, NSBox, NSBoxType, NSTitlePosition, NSBackingStoreType, NSBezierPath, NSColor, NSFont,
     NSFontAttributeName, NSGlassEffectView, NSGlassEffectViewStyle, NSImage, NSImageView,
     NSPasteboard, NSPasteboardWriting, NSScreen, NSTextField, NSWindow,
     NSWindowCollectionBehavior, NSWindowStyleMask,
@@ -43,6 +43,9 @@ pub struct Popup {
     /// Liquid Glass backdrop (macOS 26+'s `NSGlassEffectView`) filling the
     /// window behind the label/image, resized to match on every `show()`.
     glass: Retained<NSGlassEffectView>,
+    /// The scheme's background color, laid over the glass at an opacity
+    /// set by `Scheme::glass` - opaque hides the glass entirely.
+    backdrop: Retained<NSBox>,
     label: Retained<NSTextField>,
     image_view: Retained<NSImageView>,
     mtm: MainThreadMarker,
@@ -55,6 +58,24 @@ pub struct Popup {
     /// The HTML currently in the label and the `(width, height)` measured
     /// for it.
     layout: RefCell<Option<(String, f64, f64)>>,
+    /// Whether the dark scheme is the one applied (see `apply_theme`).
+    dark: std::cell::Cell<bool>,
+}
+
+/// Whether the system is currently in dark mode.
+pub fn system_dark(mtm: MainThreadMarker) -> bool {
+    let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
+    NSApplication::sharedApplication(mtm)
+        .effectiveAppearance()
+        .bestMatchFromAppearancesWithNames(&names)
+        .is_some_and(|name| unsafe { &*name == NSAppearanceNameDarkAqua })
+}
+
+/// `#RRGGBB` as an sRGB `NSColor` with the given alpha (black if the text
+/// doesn't parse).
+pub fn color_from_hex(hex: &str, alpha: f64) -> Retained<NSColor> {
+    let (r, g, b) = crate::config::parse_hex(hex).unwrap_or((0.0, 0.0, 0.0));
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha)
 }
 
 impl Popup {
@@ -81,13 +102,6 @@ impl Popup {
             // The window itself is transparent; the glass backdrop below
             // supplies the actual panel background.
             window.setBackgroundColor(Some(&NSColor::clearColor()));
-            // Every text color in `format` is a pale tone picked for a dark
-            // backdrop. Under the light system appearance the glass below
-            // renders as a light gray even with its dark tint, leaving that
-            // text washed out, so the popup always takes the dark look.
-            if let Some(dark) = NSAppearance::appearanceNamed(NSAppearanceNameDarkAqua) {
-                window.setAppearance(Some(&dark));
-            }
             window.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::Stationary
@@ -97,11 +111,19 @@ impl Popup {
             let glass = NSGlassEffectView::new(mtm);
             glass.setStyle(NSGlassEffectViewStyle::Regular);
             glass.setCornerRadius(16.0);
-            // A dark tint keeps the pale pink/green/gray text readable
-            // over arbitrary desktop content behind the glass, rather than
-            // relying on whatever's back there being dark enough on its
-            // own - the same role the old solid background color played.
-            glass.setTintColor(Some(&NSColor::colorWithWhite_alpha(0.05, 0.6)));
+
+            // The scheme's background over the glass keeps its text
+            // readable over arbitrary desktop content behind it; colored
+            // and made translucent by `apply_theme`.
+            let backdrop = NSBox::new(mtm);
+            backdrop.setBoxType(NSBoxType::Custom);
+            backdrop.setTitlePosition(NSTitlePosition::NoTitle);
+            backdrop.setBorderWidth(0.0);
+            backdrop.setCornerRadius(16.0);
+            backdrop.setContentViewMargins(CGSize {
+                width: 0.0,
+                height: 0.0,
+            });
 
             let label = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
             label.setEditable(false);
@@ -116,6 +138,7 @@ impl Popup {
             if let Some(content_view) = window.contentView() {
                 // Glass first, so it sits behind the label/image in z-order.
                 content_view.addSubview(&glass);
+                content_view.addSubview(&backdrop);
                 content_view.addSubview(&label);
                 content_view.addSubview(&image_view);
             }
@@ -123,12 +146,15 @@ impl Popup {
             let popup = Self {
                 window,
                 glass,
+                backdrop,
                 label,
                 image_view,
                 mtm,
                 debug: std::cell::Cell::new(debug),
                 layout: RefCell::new(None),
+                dark: std::cell::Cell::new(true),
             };
+            popup.apply_theme(system_dark(mtm));
             // AppKit's HTML importer and text layout load lazily and take a
             // few hundred ms the first time; pay that at launch rather than
             // on the first Command press.
@@ -256,10 +282,41 @@ impl Popup {
     /// called right before every `setFrame_display`, since the window's
     /// own auto-resizing doesn't extend to manually-added subviews.
     fn resize_glass(&self, width: f64, height: f64) {
-        self.glass.setFrame(CGRect {
+        let frame = CGRect {
             origin: CGPoint { x: 0.0, y: 0.0 },
             size: CGSize { width, height },
-        });
+        };
+        self.glass.setFrame(frame);
+        self.backdrop.setFrame(frame);
+    }
+
+    /// Switches to the light or dark scheme from the settings: the glass
+    /// takes the matching system look, the backdrop the scheme's background
+    /// and opacity, and the text is re-colored on its next render.
+    pub fn apply_theme(&self, dark: bool) {
+        self.dark.set(dark);
+        let config = crate::config::get();
+        let scheme = config.scheme(dark);
+        let name = unsafe {
+            if dark {
+                NSAppearanceNameDarkAqua
+            } else {
+                NSAppearanceNameAqua
+            }
+        };
+        if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+            self.window.setAppearance(Some(&appearance));
+        }
+        self.backdrop
+            .setFillColor(&color_from_hex(&scheme.background, 1.0 - scheme.glass));
+        self.label
+            .setTextColor(Some(&color_from_hex(&scheme.text, 1.0)));
+        self.layout.borrow_mut().take();
+    }
+
+    /// Whether the dark scheme is the one applied.
+    pub fn is_dark(&self) -> bool {
+        self.dark.get()
     }
 
     /// Shows the popup pinned to the bottom-right with text only and no
@@ -340,9 +397,11 @@ impl Popup {
     /// terms and comes out roughly twice the height the cell actually uses,
     /// leaving the popup with a large empty area under the text.
     fn set_text(&self, html: &str) -> (f64, f64) {
-        match html_to_attributed_string(html) {
+        let dark = self.dark.get();
+        let html = crate::format::themed(html, crate::config::get().scheme(dark), dark);
+        match html_to_attributed_string(&html) {
             Some(attr) => self.label.setAttributedStringValue(&attr),
-            None => self.label.setStringValue(&NSString::from_str(html)),
+            None => self.label.setStringValue(&NSString::from_str(&html)),
         }
         let Some(cell) = self.label.cell() else {
             return (MAX_WIDTH, 18.0);
