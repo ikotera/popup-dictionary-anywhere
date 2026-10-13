@@ -102,10 +102,9 @@ struct Shared {
     wake: Condvar,
     /// Finished frame waiting for the main thread.
     frame: Mutex<Option<Frame>>,
-    /// Set once Vision and the dictionary have loaded. The first OCR after
-    /// a new build can take minutes - the text recognizer's model is
-    /// compiled for the Neural Engine by a system daemon - and until then
-    /// no frame can come out, so the app needs to be able to say so.
+    /// Set once Vision (at its Fast level) and the dictionary have loaded.
+    /// Accurate's model, which can take many minutes to compile after a new
+    /// build, is prepared afterwards without holding this up.
     ready: AtomicBool,
     /// How many capture attempts in a row have come back empty - the
     /// deprecated `CGWindowListCreateImage` (see `capture.rs`) has been
@@ -345,6 +344,9 @@ fn run(
             }
         });
         shared.ready.store(true, Ordering::Relaxed);
+        // Ready means Fast is: Accurate gets compiled behind it (see
+        // `ocr::prepare_accurate`).
+        ocr::prepare_accurate();
     }
 
     // The last full OCR: capture rect, its image, and what Vision found.

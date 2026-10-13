@@ -465,12 +465,13 @@ impl AppState {
             },
             {
                 let (failures, last) = self.worker.ocr_failures();
+                let level = ocr::accuracy_status();
                 (
                     "文字認識",
                     match (failures, last) {
-                        (0, _) => "正常".to_string(),
-                        (n, Some(msg)) => format!("連続 {n} 回失敗中／直近: {msg}"),
-                        (n, None) => format!("連続 {n} 回失敗中"),
+                        (0, _) => format!("{level}／正常"),
+                        (n, Some(msg)) => format!("{level}／連続 {n} 回失敗中／直近: {msg}"),
+                        (n, None) => format!("{level}／連続 {n} 回失敗中"),
                     },
                     failures > 0,
                 )
@@ -644,7 +645,7 @@ fn warming_up_html() -> String {
         "準備中です",
         &[
             "文字認識と辞書を読み込んでいます。",
-            "新しいバージョンの初回起動時は、文字認識モデルの準備に数分かかることがあります。",
+            "通常は数秒で終わります。高精度の文字認識はその後、裏で準備されます。",
         ],
     )
 }

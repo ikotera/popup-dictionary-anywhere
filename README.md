@@ -39,9 +39,14 @@ The settings panel shows which of the three are granted, with a button for
 each pane. They're remembered per app *identity*, and the bundle is signed
 ad hoc, so every rebuild means granting them again.
 
-The first launch of a new build can also take a few minutes before the
-first lookup: Vision's text recognizer has its model compiled for the
-Neural Engine by a system daemon. The popup says "準備中です" meanwhile.
+The first launch of a new build has Vision's Accurate text recognizer
+compiled for the Neural Engine by a system daemon, which has been seen to
+take close to ten minutes - or to fail, leaving every Accurate request in
+the process failing too. So lookups start on the Fast recognizer, ready in
+seconds, while Accurate is prepared on a background thread; the app
+switches over once Accurate has worked once, and falls back to Fast (and
+prepares again) if it ever fails later. Debug mode's 文字認識 row shows
+which one is in use.
 
 ## Using it
 

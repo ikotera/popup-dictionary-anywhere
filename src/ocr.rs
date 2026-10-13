@@ -1,7 +1,9 @@
 //! Runs Vision's text recognizer over a captured strip and figures out
 //! which word/phrase sits at-or-right-of a given point within it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::AnyThread;
@@ -19,6 +21,96 @@ static FAST: AtomicBool = AtomicBool::new(false);
 /// per capture, at some cost in accuracy on small or unusual fonts).
 pub fn set_fast(fast: bool) {
     FAST.store(fast, Ordering::Relaxed);
+}
+
+// Accurate recognition needs its model compiled for the Neural Engine
+// first, once per build, by a system daemon - and that has been seen to take
+// close to ten minutes, or to fail outright with
+// `CRImageReaderErrorDomain` 1, after which every Accurate request in the
+// process keeps failing. So recognition runs at the Fast level (ready in a
+// few seconds) until a background thread has had Accurate succeed once on
+// real text, and drops back to Fast - and starts that thread again - if
+// Accurate ever fails later on.
+
+/// Whether Accurate has been seen to work in this process.
+static ACCURATE_READY: AtomicBool = AtomicBool::new(false);
+/// Whether the background thread preparing Accurate is running.
+static PREPARING: AtomicBool = AtomicBool::new(false);
+/// When preparation started, how many attempts have failed, and the last
+/// error - for the debug popup.
+static PREP_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+static PREP_FAILURES: AtomicU64 = AtomicU64::new(0);
+static PREP_ERROR: Mutex<Option<String>> = Mutex::new(None);
+/// The most recent capture Fast found text in. Preparation has to run on
+/// one: on a blank image Vision can finish without ever loading the
+/// recognizer, which would make Accurate look ready when it isn't.
+static SAMPLE: Mutex<Option<SendImage>> = Mutex::new(None);
+/// How long to wait before trying Accurate again after it failed.
+const PREP_RETRY: Duration = Duration::from_secs(20);
+
+struct SendImage(CFRetained<CGImage>);
+// SAFETY: CGImage is immutable and documented as safe to use from any
+// thread.
+unsafe impl Send for SendImage {}
+
+/// Starts preparing Accurate in the background, unless that's already
+/// happening or Fast was asked for outright.
+pub fn prepare_accurate() {
+    if FAST.load(Ordering::Relaxed) || PREPARING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    *PREP_SINCE.lock().unwrap() = Some(Instant::now());
+    std::thread::Builder::new()
+        .name("ocr-accurate-prepare".into())
+        .spawn(|| {
+            loop {
+                let sample = SAMPLE.lock().unwrap().as_ref().map(|s| s.0.clone());
+                let Some(image) = sample else {
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                };
+                let outcome = objc2::rc::autoreleasepool(|_| {
+                    recognize_text(&image, true).map(|found| found.count() > 0)
+                });
+                match outcome {
+                    Ok(true) => break,
+                    // Nothing read from it: wait for a capture that has text.
+                    Ok(false) => {
+                        SAMPLE.lock().unwrap().take();
+                    }
+                    Err(error) => {
+                        PREP_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        *PREP_ERROR.lock().unwrap() = Some(error);
+                        std::thread::sleep(PREP_RETRY);
+                    }
+                }
+            }
+            ACCURATE_READY.store(true, Ordering::Relaxed);
+            PREPARING.store(false, Ordering::Relaxed);
+        })
+        .expect("failed to start OCR preparation thread");
+}
+
+/// Which recognition level is in use, for the debug popup.
+pub fn accuracy_status() -> String {
+    if FAST.load(Ordering::Relaxed) {
+        return "高速（--fast-ocr 指定）".to_string();
+    }
+    if ACCURATE_READY.load(Ordering::Relaxed) {
+        return "高精度".to_string();
+    }
+    let since = PREP_SINCE
+        .lock()
+        .unwrap()
+        .map_or(0.0, |t| t.elapsed().as_secs_f64());
+    let mut status = format!("高速（高精度モデルを準備中 {since:.0} 秒");
+    let failures = PREP_FAILURES.load(Ordering::Relaxed);
+    if failures > 0 {
+        let error = PREP_ERROR.lock().unwrap().clone().unwrap_or_default();
+        status.push_str(&format!("、失敗 {failures} 回: {error}"));
+    }
+    status.push('）');
+    status
 }
 
 /// A word/token recognized on the line, with its bounding box in
@@ -39,8 +131,8 @@ pub struct OcrHit {
 
 /// Debug helper: dumps every recognized line's text and bounding box.
 pub fn debug_dump(image: &CFRetained<CGImage>) {
-    match recognize_text(image) {
-        Err(_) => println!("(no OCR results)"),
+    match recognize_text(image, !FAST.load(Ordering::Relaxed)) {
+        Err(error) => println!("(no OCR results: {error})"),
         Ok(observations) => {
             for obs in observations.iter() {
                 let bbox: CGRect = unsafe { obs.boundingBox() };
@@ -65,9 +157,22 @@ pub fn recognize(image: &CFRetained<CGImage>) -> Option<Recognized> {
     recognize_checked(image).ok()
 }
 
-/// [`recognize`], but saying why Vision came back with nothing.
+/// [`recognize`], but saying why Vision came back with nothing. Uses
+/// Accurate once it's known to work, Fast until then (see `ACCURATE_READY`).
 pub fn recognize_checked(image: &CFRetained<CGImage>) -> Result<Recognized, String> {
-    recognize_text(image).map(Recognized)
+    let accurate = !FAST.load(Ordering::Relaxed) && ACCURATE_READY.load(Ordering::Relaxed);
+    let result = match recognize_text(image, accurate) {
+        Err(_) if accurate => {
+            ACCURATE_READY.store(false, Ordering::Relaxed);
+            prepare_accurate();
+            recognize_text(image, false)
+        }
+        result => result,
+    };
+    if !accurate && result.as_ref().is_ok_and(|found| found.count() > 0) {
+        *SAMPLE.lock().unwrap() = Some(SendImage(image.clone()));
+    }
+    result.map(Recognized)
 }
 
 /// Runs OCR on `image` and returns the phrase-search string: the run of
@@ -145,6 +250,7 @@ pub fn hit_at(recognized: &Recognized, cursor_nx: f64, cursor_ny: f64) -> Option
 
 fn recognize_text(
     image: &CFRetained<CGImage>,
+    accurate: bool,
 ) -> Result<Retained<NSArray<VNRecognizedTextObservation>>, String> {
     unsafe {
         let options: Retained<NSDictionary<NSString, objc2::runtime::AnyObject>> =
@@ -157,12 +263,12 @@ fn recognize_text(
         );
 
         let request = VNRecognizeTextRequest::new();
-        if FAST.load(Ordering::Relaxed) {
-            request.setRecognitionLevel(VNRequestTextRecognitionLevel::Fast);
-            request.setUsesLanguageCorrection(false);
-        } else {
+        if accurate {
             request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
             request.setUsesLanguageCorrection(true);
+        } else {
+            request.setRecognitionLevel(VNRequestTextRecognitionLevel::Fast);
+            request.setUsesLanguageCorrection(false);
         }
         // English only: the lookup dictionary is English-to-Japanese, and
         // each extra language makes Accurate recognition slower.
