@@ -486,7 +486,7 @@ impl MenuBarController {
         let width = 380.0;
         let row_height = 30.0;
         let rows = 17.0;
-        let height = rows * row_height + 96.0;
+        let height = rows * row_height + 136.0;
 
         let view = NSView::initWithFrame(
             NSView::alloc(mtm),
