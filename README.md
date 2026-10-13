@@ -36,8 +36,11 @@ afterwards:
   picture, and the popup says so.
 
 The settings panel shows which of the three are granted, with a button for
-each pane. They're remembered per app *identity*, and the bundle is signed
-ad hoc, so every rebuild means granting them again.
+each pane. They're remembered per app *identity*. `build_app.sh` signs with
+an Apple Development certificate when the keychain has one (or with
+`$SIGN_IDENTITY`), making that identity the team and bundle ID, so the
+permissions survive rebuilds; signed ad hoc instead, the identity is a hash
+of the binary and every rebuild means granting them again.
 
 The first launch of a new build has Vision's Accurate text recognizer
 compiled for the Neural Engine by a system daemon, which has been seen to
@@ -46,7 +49,10 @@ the process failing too. So lookups start on the Fast recognizer, ready in
 seconds, while Accurate is prepared on a background thread; the app
 switches over once Accurate has worked once, and falls back to Fast (and
 prepares again) if it ever fails later. Debug mode's 文字認識 row shows
-which one is in use.
+which one is in use. The compiled model is cached per executable *path*
+- reinstalling a new build over the old one at the same place reuses it,
+whatever the signature - but nothing is cached when the compile fails, so
+the next launch tries again from scratch.
 
 ## Using it
 

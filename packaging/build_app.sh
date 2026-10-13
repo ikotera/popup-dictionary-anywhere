@@ -66,11 +66,22 @@ PLIST
 printf '"CFBundleName" = "どこでもポップアップ辞書";\n"CFBundleDisplayName" = "どこでもポップアップ辞書";\n' \
     > "$APP/Contents/Resources/ja.lproj/InfoPlist.strings"
 
-# An ad-hoc signature keeps the bundle identity stable, which is what the
-# Accessibility and Screen Recording permissions are remembered against.
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 \
-    && echo "==> signed (ad-hoc)" \
-    || echo "==> codesign failed; permissions may need re-granting after each rebuild"
+# Signed with an Apple Development certificate when the keychain has one
+# (or with $SIGN_IDENTITY): the app's identity is then the team and bundle
+# ID rather than a hash of the binary, so it stays the same across rebuilds
+# - which is what the Accessibility, Input Monitoring and Screen Recording
+# permissions are remembered against. Ad hoc otherwise, where every rebuild
+# is a new identity and the permissions have to be granted again.
+IDENTITY="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)}"
+if [ -n "$IDENTITY" ] \
+    && codesign --force --deep --sign "$IDENTITY" "$APP" >/dev/null 2>&1; then
+    echo "==> signed ($IDENTITY)"
+elif codesign --force --deep --sign - "$APP" >/dev/null 2>&1; then
+    echo "==> signed (ad-hoc); permissions need re-granting after each rebuild"
+else
+    echo "==> codesign failed; permissions may need re-granting after each rebuild"
+fi
 
 echo "==> done: $APP"
 echo "    install with: cp -R \"$APP\" /Applications/"
