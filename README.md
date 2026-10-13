@@ -49,10 +49,11 @@ the process failing too. So lookups start on the Fast recognizer, ready in
 seconds, while Accurate is prepared on a background thread; the app
 switches over once Accurate has worked once, and falls back to Fast (and
 prepares again) if it ever fails later. Debug mode's 文字認識 row shows
-which one is in use. The compiled model is cached per executable *path*
-- reinstalling a new build over the old one at the same place reuses it,
-whatever the signature - but nothing is cached when the compile fails, so
-the next launch tries again from scratch.
+which one is in use. In tests on macOS 27 (Apple's cache isn't documented),
+the compiled model appeared to be cached per executable *path*: a new build
+installed over the old one at the same place reused it, whatever the
+signature, while the same build at a new path compiled again. Nothing
+seemed to be cached when the compile failed, so the next launch starts over.
 
 ## Using it
 
