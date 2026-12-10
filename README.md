@@ -487,3 +487,10 @@ signs the result into `dist/`.
   occasionally produce a nonsense candidate string, which is harmless
   (it just fails to resolve) but means the fallback list isn't exhaustive
   in either direction.
+
+## License
+
+個人用のソフトウェアで、無保証で提供します。サポートは行いません。
+This is personal software, provided "as is" without warranty of any kind. No support is provided.
+
+Licensed under either of [MIT License](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE), at your option (`MIT OR Apache-2.0`).
