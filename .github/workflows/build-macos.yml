@@ -1,0 +1,55 @@
+# macOS 用 .app を Actions 上でビルドして成果物（zip）として上げる。
+# 手元の Mac ではビルドしない方針（packaging/build_app.sh は Actions から呼ぶ）。
+name: build-macos
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - "LICENSE*"
+      - ".gitignore"
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  APP_NAME: "Popup Dictionary Anywhere"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # テスト関数が無いため cargo test は省く（テストを足したら --locked で追加する）。
+      # build_app.sh が cargo build --release・アイコン生成・Info.plist・署名（鍵が無ければ ad-hoc）まで行う。
+      - name: .app を組み立てる
+        run: packaging/build_app.sh
+
+      - name: zip にする
+        run: |
+          mkdir -p out
+          ditto -c -k --sequesterRsrc --keepParent "dist/${APP_NAME}.app" "out/${APP_NAME}.app.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: popup-dictionary-anywhere-macos-arm64-${{ github.sha }}
+          path: out/*
+          retention-days: 7
+          if-no-files-found: error

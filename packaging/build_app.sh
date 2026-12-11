@@ -11,7 +11,7 @@ DIST="dist"
 APP="$DIST/$APP_NAME.app"
 
 echo "==> building the binary"
-cargo build --release
+cargo build --release --locked
 
 echo "==> drawing the icons"
 ICONSET="$DIST/AppIcon.iconset"
